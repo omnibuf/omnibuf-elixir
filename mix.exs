@@ -3,6 +3,7 @@ defmodule OmniBuf.MixProject do
 
   @version "0.1.7"
   @source_url "https://github.com/omnibuf/omnibuf-elixir"
+  @homepage_url "https://omnibuf.com/elixir"
 
   def project do
     [
@@ -17,7 +18,8 @@ defmodule OmniBuf.MixProject do
       description: description(),
       package: package(),
       docs: docs(),
-      source_url: @source_url
+      source_url: @source_url,
+      homepage_url: @homepage_url
     ]
   end
 
@@ -69,7 +71,7 @@ defmodule OmniBuf.MixProject do
     [
       name: "omnibuf",
       licenses: ["Apache-2.0"],
-      links: %{"GitHub" => @source_url},
+      links: %{"Website" => @homepage_url, "GitHub" => @source_url},
       files:
         ~w(lib native/omnibuf_nif/Cargo.toml native/omnibuf_nif/src mix.exs README.md LICENSE .formatter.exs)
     ]
