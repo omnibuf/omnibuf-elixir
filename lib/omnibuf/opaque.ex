@@ -176,33 +176,45 @@ defmodule OmniBuf.Opaque do
   @spec splice(binary(), %{optional(non_neg_integer()) => iodata()}) ::
           {:ok, binary()} | {:error, Error.t()}
   def splice(packet, dirty) when is_binary(packet) and is_map(dirty) do
-    cond do
-      Native.enabled?() ->
-        Native.opaque_splice(packet, dirty)
+    with :ok <- validate_dirty_keys(dirty) do
+      cond do
+        Native.enabled?() ->
+          Native.opaque_splice(packet, dirty)
 
-      map_size(dirty) == 0 ->
-        case validate_framing(packet) do
-          :ok -> {:ok, packet}
-          {:error, _} = err -> err
-        end
+        map_size(dirty) == 0 ->
+          case validate_framing(packet) do
+            :ok -> {:ok, packet}
+            {:error, _} = err -> err
+          end
 
-      true ->
-        total = byte_size(packet)
+        true ->
+          total = byte_size(packet)
 
-        case splice_loop(packet, packet, 0, total, dirty, MapSet.new(), []) do
-          {:ok, chunks, emitted} ->
-            trailing_dirty =
-              dirty
-              |> Enum.reject(fn {fnum, _} -> MapSet.member?(emitted, fnum) end)
-              |> Enum.sort_by(fn {fnum, _} -> fnum end)
-              |> Enum.map(fn {_fnum, iodata} -> iodata end)
+          case splice_loop(packet, packet, 0, total, dirty, MapSet.new(), []) do
+            {:ok, chunks, emitted} ->
+              trailing_dirty =
+                dirty
+                |> Enum.reject(fn {fnum, _} -> MapSet.member?(emitted, fnum) end)
+                |> Enum.sort_by(fn {fnum, _} -> fnum end)
+                |> Enum.map(fn {_fnum, iodata} -> iodata end)
 
-            {:ok, IO.iodata_to_binary([Enum.reverse(chunks), trailing_dirty])}
+              {:ok, IO.iodata_to_binary([Enum.reverse(chunks), trailing_dirty])}
 
-          {:error, _} = err ->
-            err
-        end
+            {:error, _} = err ->
+              err
+          end
+      end
     end
+  end
+
+  defp validate_dirty_keys(dirty) do
+    Enum.reduce_while(dirty, :ok, fn
+      {fnum, _}, :ok when is_integer(fnum) and fnum >= 1 and fnum <= 536_870_911 ->
+        {:cont, :ok}
+
+      {fnum, _}, :ok ->
+        {:halt, Error.parse(:invalid_field_zero, "invalid splice field number #{inspect(fnum)}")}
+    end)
   end
 
   defp validate_framing(<<>>), do: :ok

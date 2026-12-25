@@ -128,7 +128,7 @@ defmodule OmniBuf.SchemaMeta do
   defp decode_body_with_budget(bin, depth, acc, %{max_depth: max_depth} = budget) do
     with {:ok, field_num, wt, rest} <- Wire.decode_tag(bin) do
       case {field_num, wt} do
-        {0, 12} ->
+        {0, _} ->
           Error.parse(
             :invalid_field_zero,
             "nested Field #0 (SchemaMeta) is not allowed inside SchemaMeta"
@@ -139,6 +139,12 @@ defmodule OmniBuf.SchemaMeta do
             acc = if name != "", do: %{acc | type_name: name}, else: acc
             decode_body_with_budget(tail, depth, acc, budget)
           end
+
+        {1, bad_wt} ->
+          Error.parse(
+            :schema_meta_type_mismatch,
+            "SchemaMeta.type_name (field #1) must be WireString(10), got #{bad_wt}"
+          )
 
         {2, 14} ->
           if depth + 1 > max_depth do
@@ -153,6 +159,12 @@ defmodule OmniBuf.SchemaMeta do
             end
           end
 
+        {2, bad_wt} ->
+          Error.parse(
+            :schema_meta_type_mismatch,
+            "SchemaMeta.fields (field #2) must be WireMap(14), got #{bad_wt}"
+          )
+
         {3, 14} ->
           if depth + 1 > max_depth do
             Error.parse(:max_depth_exceeded, "max depth exceeded in SchemaMeta.children")
@@ -161,11 +173,22 @@ defmodule OmniBuf.SchemaMeta do
                    Wire.decode_map_header(rest, budget.max_elements),
                  :ok <- check_children_map_types(kt, vt),
                  {:ok, budget} <- add_meta_elements(budget, count),
-                 {:ok, new_children, new_budget} <-
-                   decode_children_map(entries_bin, count, depth + 1, acc.children, budget) do
-              decode_body_with_budget(tail, depth, %{acc | children: new_children}, new_budget)
+                 {:ok, map_children, new_budget} <-
+                   decode_children_map(entries_bin, count, depth + 1, %{}, budget) do
+              merged_children =
+                Map.merge(acc.children, map_children, fn _k, existing, next ->
+                  merge(existing, next)
+                end)
+
+              decode_body_with_budget(tail, depth, %{acc | children: merged_children}, new_budget)
             end
           end
+
+        {3, bad_wt} ->
+          Error.parse(
+            :schema_meta_type_mismatch,
+            "SchemaMeta.children (field #3) must be WireMap(14), got #{bad_wt}"
+          )
 
         {_unknown, _wt} ->
           with {:ok, tail, new_budget} <-

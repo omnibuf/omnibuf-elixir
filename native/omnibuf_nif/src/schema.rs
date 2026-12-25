@@ -837,7 +837,18 @@ fn encode_element<'a, const BOUNDED: bool>(
             let bits = decode_f64_bits(val)?;
             dst.extend_from_slice(&bits.to_le_bytes());
         }
-        ElemKind::String | ElemKind::Bytes => {
+        ElemKind::String => {
+            let bin: Binary<'a> = val.decode()?;
+            let slice = bin.as_slice();
+            if std::str::from_utf8(slice).is_err() {
+                return Err(EncodeErr::Nif(rustler::Error::BadArg));
+            }
+            if BOUNDED && dst.len().saturating_add(slice.len()) > NORMAL_ENCODE_MAX_BYTES {
+                return Err(EncodeErr::DirtyYield);
+            }
+            append_bytes_elem(dst, slice);
+        }
+        ElemKind::Bytes => {
             let bin: Binary<'a> = val.decode()?;
             let slice = bin.as_slice();
             if BOUNDED && dst.len().saturating_add(slice.len()) > NORMAL_ENCODE_MAX_BYTES {

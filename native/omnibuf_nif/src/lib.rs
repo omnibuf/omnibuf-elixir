@@ -489,6 +489,15 @@ fn opaque_splice_impl<'a>(env: Env<'a>, packet: Binary<'a>, dirty_list: Term<'a>
                 DecodeErr::new(atoms::parse_error(), "invalid dirty entry"),
             );
         };
+        if fnum == 0 || u64::from(fnum) > omnibuf::wire::MAX_FIELD_NUMBER {
+            return err_tuple(
+                env,
+                DecodeErr::new(
+                    atoms::invalid_field_zero(),
+                    format!("invalid splice field number {fnum}"),
+                ),
+            );
+        }
         let Ok(bin) = Binary::from_iolist(iodata_term) else {
             return err_tuple(
                 env,
