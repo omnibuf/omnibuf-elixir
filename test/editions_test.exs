@@ -928,6 +928,609 @@ defmodule OmniBuf.EditionsTest do
       ed_unk = %RefEditions{status: -42}
       assert {:ok, ^ed_unk} = OmniProtobuf.decode(OmniProtobuf.encode(ed_unk), RefEditions)
     end
+
+    defmodule RefClosedColor do
+      use Protobuf, enum: true, syntax: :editions
+      field(:CLOSED_COLOR_RED, 1)
+      field(:CLOSED_COLOR_BLUE, 2)
+    end
+
+    defmodule RefClosedNegFirst do
+      use Protobuf, enum: true, syntax: :editions
+      field(:CLOSED_NEG_FIRST, -3)
+      field(:CLOSED_NEG_SECOND, 5)
+    end
+
+    defmodule RefClosedMapTag do
+      use Protobuf, enum: true, syntax: :editions
+      field(:CLOSED_MAP_TAG_UNSPECIFIED, 0)
+      field(:CLOSED_MAP_TAG_PRIMARY, 1)
+    end
+
+    defmodule RefOpenMode do
+      use Protobuf, enum: true, syntax: :editions
+      field(:OPEN_MODE_UNSPECIFIED, 0)
+      field(:OPEN_MODE_FAST, 7)
+    end
+
+    defmodule RefNestedDefaults do
+      use Protobuf, syntax: :editions
+      field(:port, 1, optional: true, type: :uint32, default: 8080)
+      field(:color, 2, optional: true, type: RefClosedColor, enum: true)
+    end
+
+    defmodule RefConfig.LabelsEntry do
+      use Protobuf, map: true, syntax: :editions
+      field(:key, 1, type: :string)
+      field(:value, 2, type: RefClosedMapTag, enum: true)
+    end
+
+    defmodule RefConfig do
+      use Protobuf, syntax: :editions
+
+      field(:timeout_ms, 1, optional: true, type: :int32, default: 5000)
+      field(:offset, 2, optional: true, type: :int64, default: -42)
+      field(:retries, 3, optional: true, type: :uint32, default: 3)
+      field(:enabled, 4, optional: true, type: :bool, default: true)
+      field(:neg_zero_f32, 5, optional: true, type: :float, default: -0.0)
+      field(:neg_zero_f64, 6, optional: true, type: :double, default: -0.0)
+      field(:pos_inf, 7, optional: true, type: :double, default: "inf")
+      field(:neg_inf, 8, optional: true, type: :double, default: "-inf")
+      field(:nan_val, 9, optional: true, type: :double, default: "nan")
+      field(:host, 10, optional: true, type: :string, default: "localhost\n\"世界\"")
+      field(:magic, 11, optional: true, type: :bytes, default: <<0x00, 0xFF, 0xFE>>)
+      field(:color, 12, optional: true, type: RefClosedColor, enum: true)
+
+      field(:explicit_color, 13,
+        optional: true,
+        type: RefClosedColor,
+        enum: true,
+        default: :CLOSED_COLOR_BLUE
+      )
+
+      field(:mode, 14, optional: true, type: RefOpenMode, enum: true, default: :OPEN_MODE_FAST)
+      field(:palette, 15, repeated: true, type: RefClosedColor, enum: true)
+      field(:labels, 16, repeated: true, type: RefConfig.LabelsEntry, map: true)
+      field(:neg_enum, 17, optional: true, type: RefClosedNegFirst, enum: true)
+      field(:nested, 18, optional: true, type: RefNestedDefaults)
+    end
+
+    test "supports closed enums and non-zero defaults in Tier 2 OmniBuf.Protobuf" do
+      # 1. Empty struct (all explicit-presence fields nil) encodes to 0 bytes; get_field resolves defaults
+      empty = OmniProtobuf.empty(RefConfig)
+      assert OmniProtobuf.encode(empty) == <<>>
+      assert OmniProtobuf.has_field?(empty, :timeout_ms) == false
+      assert OmniProtobuf.has_field?(empty, :color) == false
+      assert OmniProtobuf.get_field(empty, :timeout_ms) == 5000
+      assert OmniProtobuf.get_field(empty, :offset) == -42
+      assert OmniProtobuf.get_field(empty, :retries) == 3
+      assert OmniProtobuf.get_field(empty, :enabled) == true
+      assert <<OmniProtobuf.get_field(empty, :neg_zero_f32)::little-float-32>> == <<0, 0, 0, 128>>
+
+      assert <<OmniProtobuf.get_field(empty, :neg_zero_f64)::little-float-64>> ==
+               <<0, 0, 0, 0, 0, 0, 0, 128>>
+
+      assert OmniProtobuf.get_field(empty, :pos_inf) == :infinity
+      assert OmniProtobuf.get_field(empty, :neg_inf) == :neg_infinity
+      assert OmniProtobuf.get_field(empty, :nan_val) == :nan
+      assert OmniProtobuf.get_field(empty, :host) == "localhost\n\"世界\""
+      assert OmniProtobuf.get_field(empty, :magic) == <<0x00, 0xFF, 0xFE>>
+      assert OmniProtobuf.get_field(empty, :color) == :CLOSED_COLOR_RED
+      assert OmniProtobuf.get_field(empty, :explicit_color) == :CLOSED_COLOR_BLUE
+      assert OmniProtobuf.get_field(empty, :mode) == :OPEN_MODE_FAST
+      assert OmniProtobuf.get_field(empty, :neg_enum) == :CLOSED_NEG_FIRST
+
+      # 2. Replace mode decode of empty bytes resets all absent fields to declared defaults
+      assert {:ok, dec_empty} = OmniProtobuf.decode(<<>>, RefConfig)
+      assert dec_empty.timeout_ms == 5000
+      assert dec_empty.offset == -42
+      assert dec_empty.retries == 3
+      assert dec_empty.enabled == true
+      assert <<dec_empty.neg_zero_f32::little-float-32>> == <<0, 0, 0, 128>>
+      assert <<dec_empty.neg_zero_f64::little-float-64>> == <<0, 0, 0, 0, 0, 0, 0, 128>>
+      assert dec_empty.pos_inf == :infinity
+      assert dec_empty.neg_inf == :neg_infinity
+      assert dec_empty.nan_val == :nan
+      assert dec_empty.host == "localhost\n\"世界\""
+      assert dec_empty.magic == <<0x00, 0xFF, 0xFE>>
+      assert dec_empty.color == :CLOSED_COLOR_RED
+      assert dec_empty.explicit_color == :CLOSED_COLOR_BLUE
+      assert dec_empty.mode == :OPEN_MODE_FAST
+      assert dec_empty.neg_enum == :CLOSED_NEG_FIRST
+
+      # 3. Present fields equal to default and explicit zero/+0.0/false/unknown closed enums emit on wire
+      # Verify WireSint encoding for closed enum
+      only_color =
+        OmniProtobuf.encode(%{empty | color: :CLOSED_COLOR_RED})
+
+      assert only_color ==
+               IO.iodata_to_binary([
+                 Wire.encode_tag(12, Wire.wire_sint()),
+                 Wire.encode_varint(Wire.encode_zigzag(1))
+               ])
+
+      # Present equal-to-default values emit non-empty wire bytes (including string "inf"/"-inf"/"nan")
+      equal_to_default = %RefConfig{
+        empty
+        | timeout_ms: 5000,
+          enabled: true,
+          neg_zero_f64: -0.0,
+          pos_inf: "inf",
+          neg_inf: "-inf",
+          nan_val: "nan",
+          color: :CLOSED_COLOR_RED
+      }
+
+      eq_bin = OmniProtobuf.encode(equal_to_default)
+      assert byte_size(eq_bin) > 0
+      assert {:ok, eq_dec} = OmniProtobuf.decode(eq_bin, RefConfig)
+      assert eq_dec.timeout_ms == 5000
+      assert eq_dec.enabled == true
+      assert <<eq_dec.neg_zero_f64::little-float-64>> == <<0, 0, 0, 0, 0, 0, 0, 128>>
+      assert eq_dec.pos_inf == :infinity
+      assert eq_dec.neg_inf == :neg_infinity
+      assert eq_dec.nan_val == :nan
+      assert eq_dec.color == :CLOSED_COLOR_RED
+
+      # Explicit zeros, false, +0.0, unknown positive/negative closed enums, repeated, map, nested
+      pop = %RefConfig{
+        empty
+        | timeout_ms: 0,
+          enabled: false,
+          neg_zero_f32: 0.0,
+          neg_zero_f64: 0.0,
+          host: "",
+          magic: <<>>,
+          color: 99,
+          explicit_color: -5,
+          mode: 0,
+          palette: [:CLOSED_COLOR_RED, :CLOSED_COLOR_BLUE, 42, -7],
+          labels: %{
+            "primary" => :CLOSED_MAP_TAG_PRIMARY,
+            "future" => 77,
+            "neg" => -9
+          },
+          neg_enum: -999,
+          nested: OmniProtobuf.empty(RefNestedDefaults)
+      }
+
+      pop_bin = OmniProtobuf.encode(pop)
+      assert {:ok, pop_dec} = OmniProtobuf.decode(pop_bin, RefConfig)
+      assert pop_dec.timeout_ms == 0
+      assert pop_dec.enabled == false
+      assert <<pop_dec.neg_zero_f32::little-float-32>> == <<0, 0, 0, 0>>
+      assert <<pop_dec.neg_zero_f64::little-float-64>> == <<0, 0, 0, 0, 0, 0, 0, 0>>
+      assert pop_dec.host == ""
+      assert pop_dec.magic == <<>>
+      assert pop_dec.color == 99
+      assert pop_dec.explicit_color == -5
+      assert pop_dec.mode == :OPEN_MODE_UNSPECIFIED
+      assert pop_dec.palette == [:CLOSED_COLOR_RED, :CLOSED_COLOR_BLUE, 42, -7]
+
+      assert pop_dec.labels == %{
+               "primary" => :CLOSED_MAP_TAG_PRIMARY,
+               "future" => 77,
+               "neg" => -9
+             }
+
+      assert pop_dec.neg_enum == -999
+      # Empty nested submessage resolves its own absent defaults on replace decode
+      assert pop_dec.nested.port == 8080
+      assert pop_dec.nested.color == :CLOSED_COLOR_RED
+      # Absent fields on pop_bin reset to declared defaults in replace mode
+      assert pop_dec.offset == -42
+      assert pop_dec.retries == 3
+      assert pop_dec.pos_inf == :infinity
+
+      # Merge mode preserves existing values when absent on wire, overwrites when present
+      patch_bin = OmniProtobuf.encode(%{empty | timeout_ms: 0})
+      assert {:ok, merged} = OmniProtobuf.merge(%{dec_empty | host: "custom"}, patch_bin)
+      assert merged.timeout_ms == 0
+      assert merged.host == "custom"
+      assert merged.enabled == true
+    end
+  end
+
+  describe "closed enums and non-zero defaults in Tier 1 (plugin, structs, getters, Opaque, escript)" do
+    test "supports closed enums (local, nested, file-level, imported Editions & proto2, repeated, map, oneof)" do
+      dep_editions = """
+      edition = "2024";
+      package depc;
+
+      option features.enum_type = CLOSED;
+
+      export enum ForeignClosed {
+        FOREIGN_CLOSED_START = 10;
+        FOREIGN_CLOSED_NEXT = 20;
+      }
+
+      export enum ForeignMapClosed {
+        FOREIGN_MAP_CLOSED_ZERO = 0;
+        FOREIGN_MAP_CLOSED_VIP = 2;
+      }
+      """
+
+      dep_proto2 = """
+      syntax = "proto2";
+      package p2e;
+
+      enum LegacyClosed {
+        LEGACY_CLOSED_FIRST = 100;
+        LEGACY_CLOSED_SECOND = 200;
+      }
+      """
+
+      main_proto = """
+      edition = "2024";
+      package closed_main;
+
+      import "dep_editions.proto";
+      import "dep_proto2.proto";
+
+      enum LocalClosed {
+        option features.enum_type = CLOSED;
+        LOCAL_CLOSED_RED = 1;
+        LOCAL_CLOSED_BLUE = 2;
+      }
+
+      enum NegFirstClosed {
+        option features.enum_type = CLOSED;
+        NEG_FIRST_CLOSED_START = -5;
+        NEG_FIRST_CLOSED_NEXT = 3;
+      }
+
+      message Holder {
+        enum NestedClosed {
+          option features.enum_type = CLOSED;
+          NESTED_CLOSED_ALPHA = 7;
+          NESTED_CLOSED_BETA = 8;
+        }
+
+        LocalClosed local_e = 1;
+        LocalClosed local_explicit = 2 [default = LOCAL_CLOSED_BLUE];
+        NegFirstClosed neg_first = 3;
+        NestedClosed nested_e = 4;
+        depc.ForeignClosed foreign_e = 5;
+        p2e.LegacyClosed legacy_e = 6;
+        repeated LocalClosed palette = 7;
+        map<string, depc.ForeignMapClosed> tagged = 8;
+        oneof pick {
+          LocalClosed pick_closed = 9;
+          int32 pick_int = 10;
+        }
+      }
+      """
+
+      files = %{
+        "dep_editions.proto" => dep_editions,
+        "dep_proto2.proto" => dep_proto2,
+        "main.proto" => main_proto
+      }
+
+      prefix = "OmniBuf.EditionsTest.Closed"
+
+      generate_and_compile!(
+        files,
+        ["dep_editions.proto", "dep_proto2.proto", "main.proto"],
+        prefix
+      )
+
+      mod = mod!([prefix, "ClosedMain", "Holder"])
+      op_mod = mod!([prefix, "ClosedMain", "Holder", "Opaque"])
+      local_enum = mod!([prefix, "ClosedMain", "LocalClosed"])
+      neg_enum = mod!([prefix, "ClosedMain", "NegFirstClosed"])
+
+      assert local_enum.local_closed_red() == 1
+      assert local_enum.local_closed_blue() == 2
+      assert neg_enum.neg_first_closed_start() == -5
+
+      for native? <- modes() do
+        :ok = Native.set_enabled(native?)
+
+        # Absent fields resolve to first declared enumerator (or explicit default)
+        empty = struct(mod)
+        assert mod.encode(empty) == <<>>
+        assert mod.has_local_e?(empty) == false
+        assert mod.get_local_e(empty) == 1
+        assert mod.has_local_explicit?(empty) == false
+        assert mod.get_local_explicit(empty) == 2
+        assert mod.has_neg_first?(empty) == false
+        assert mod.get_neg_first(empty) == -5
+        assert mod.has_nested_e?(empty) == false
+        assert mod.get_nested_e(empty) == 7
+        assert mod.has_foreign_e?(empty) == false
+        assert mod.get_foreign_e(empty) == 10
+        assert mod.has_legacy_e?(empty) == false
+        assert mod.get_legacy_e(empty) == 100
+
+        empty_op = op_mod.new(<<>>)
+        assert op_mod.has_local_e?(empty_op) == false
+        assert op_mod.get_local_e(empty_op) == 1
+        assert op_mod.has_local_explicit?(empty_op) == false
+        assert op_mod.get_local_explicit(empty_op) == 2
+        assert op_mod.has_neg_first?(empty_op) == false
+        assert op_mod.get_neg_first(empty_op) == -5
+        assert op_mod.has_nested_e?(empty_op) == false
+        assert op_mod.get_nested_e(empty_op) == 7
+        assert op_mod.has_foreign_e?(empty_op) == false
+        assert op_mod.get_foreign_e(empty_op) == 10
+        assert op_mod.has_legacy_e?(empty_op) == false
+        assert op_mod.get_legacy_e(empty_op) == 100
+
+        # Closed enum encodes as WireSint (wire type 1)
+        single_bin = mod.encode(struct(mod, local_e: 1))
+
+        assert single_bin ==
+                 IO.iodata_to_binary([
+                   Wire.encode_tag(1, Wire.wire_sint()),
+                   Wire.encode_varint(Wire.encode_zigzag(1))
+                 ])
+
+        # Unknown positive and negative numeric values preserved across singular, repeated, map, oneof
+        populated =
+          struct(mod,
+            local_e: 99,
+            local_explicit: -17,
+            neg_first: 0,
+            nested_e: -42,
+            foreign_e: 10,
+            legacy_e: -100,
+            palette: [1, 2, 42, -9],
+            tagged: %{"vip" => 2, "future" => 77, "neg" => -11},
+            pick: {:pick_closed, -88}
+          )
+
+        bin = mod.encode(populated)
+        assert {:ok, ^populated} = mod.decode(bin)
+        assert mod.has_local_e?(populated) == true
+        assert mod.get_local_e(populated) == 99
+        assert mod.get_neg_first(populated) == 0
+
+        pop_op = op_mod.new(bin)
+        assert op_mod.has_local_e?(pop_op) == true
+        assert op_mod.get_local_e(pop_op) == 99
+        assert op_mod.get_local_explicit(pop_op) == -17
+        assert op_mod.get_neg_first(pop_op) == 0
+        assert op_mod.get_nested_e(pop_op) == -42
+        assert op_mod.get_foreign_e(pop_op) == 10
+        assert op_mod.get_legacy_e(pop_op) == -100
+        assert op_mod.get_palette(pop_op) == [1, 2, 42, -9]
+        assert op_mod.get_tagged(pop_op) == %{"vip" => 2, "future" => 77, "neg" => -11}
+        assert op_mod.get_pick(pop_op) == {:pick_closed, -88}
+      end
+    end
+
+    test "supports non-zero defaults across all scalar/enum types, -0.0, inf/-inf/nan, escaped strings/bytes via escript E2E" do
+      proto = """
+      edition = "2024";
+      package cfg;
+
+      enum ClosedColor {
+        option features.enum_type = CLOSED;
+        CLOSED_COLOR_RED = 1;
+        CLOSED_COLOR_BLUE = 2;
+      }
+
+      enum OpenMode {
+        OPEN_MODE_UNSPECIFIED = 0;
+        OPEN_MODE_FAST = 7;
+      }
+
+      message Settings {
+        int32 timeout_ms = 1 [default = 5000];
+        int64 offset = 2 [default = -42];
+        uint32 retries = 3 [default = 3];
+        uint64 max_bytes = 4 [default = 18446744073709551615];
+        sint32 delta = 5 [default = -99];
+        fixed32 fx32 = 6 [default = 123456];
+        sfixed64 sfx64 = 7 [default = -9876543210];
+        bool enabled = 8 [default = true];
+        float neg_zero_f32 = 9 [default = -0.0];
+        double neg_zero_f64 = 10 [default = -0.0];
+        float pos_inf_f32 = 11 [default = inf];
+        float neg_inf_f32 = 12 [default = -inf];
+        float nan_f32 = 13 [default = nan];
+        double pos_inf_f64 = 14 [default = inf];
+        double neg_inf_f64 = 15 [default = -inf];
+        double nan_f64 = 16 [default = nan];
+        float finite_f32 = 17 [default = 1.5];
+        double finite_f64 = 18 [default = -2.25];
+        string host = 19 [default = "localhost\\n\\"世界\\"\\t\\\\"];
+        bytes magic = 20 [default = "\\x00\\xff\\xfe\\n\\t\\"\\\\\\a\\b\\f\\r\\v\\?'\\377\\000abc"];
+        ClosedColor color = 21;
+        ClosedColor explicit_color = 22 [default = CLOSED_COLOR_BLUE];
+        OpenMode mode = 23 [default = OPEN_MODE_FAST];
+      }
+      """
+
+      prefix = "OmniBuf.EditionsTest.Defaults"
+
+      {status, output, generated} =
+        run_protoc_plugin!(%{"settings.proto" => proto}, ["settings.proto"], prefix)
+
+      assert status == 0, "protoc plugin failed:\n#{output}"
+      assert Map.has_key?(generated, "settings_omnibuf.ex")
+
+      for {name, code} <- generated do
+        Code.compile_string(code, name)
+      end
+
+      mod = mod!([prefix, "Cfg", "Settings"])
+      op_mod = mod!([prefix, "Cfg", "Settings", "Opaque"])
+
+      expected_magic =
+        <<0x00, 0xFF, 0xFE, ?\n, ?\t, ?", ?\\, 0x07, 0x08, 0x0C, ?\r, 0x0B, ??, ?', 0xFF, 0x00,
+          "abc">>
+
+      for native? <- modes() do
+        :ok = Native.set_enabled(native?)
+
+        # 1. Empty struct encodes to 0 bytes; getters resolve absent fields to declared defaults
+        empty = struct(mod)
+        assert mod.encode(empty) == <<>>
+        assert {:ok, dec_empty} = mod.decode(<<>>)
+        assert dec_empty == empty
+
+        assert mod.has_timeout_ms?(dec_empty) == false
+        assert mod.get_timeout_ms(dec_empty) == 5000
+        assert mod.get_offset(dec_empty) == -42
+        assert mod.get_retries(dec_empty) == 3
+        assert mod.get_max_bytes(dec_empty) == 18_446_744_073_709_551_615
+        assert mod.get_delta(dec_empty) == -99
+        assert mod.get_fx32(dec_empty) == 123_456
+        assert mod.get_sfx64(dec_empty) == -9_876_543_210
+        assert mod.has_enabled?(dec_empty) == false
+        assert mod.get_enabled(dec_empty) == true
+        assert <<mod.get_neg_zero_f32(dec_empty)::little-float-32>> == <<0, 0, 0, 128>>
+
+        assert <<mod.get_neg_zero_f64(dec_empty)::little-float-64>> ==
+                 <<0, 0, 0, 0, 0, 0, 0, 128>>
+
+        assert mod.get_pos_inf_f32(dec_empty) == :infinity
+        assert mod.get_neg_inf_f32(dec_empty) == :neg_infinity
+        assert mod.get_nan_f32(dec_empty) == :nan
+        assert mod.get_pos_inf_f64(dec_empty) == :infinity
+        assert mod.get_neg_inf_f64(dec_empty) == :neg_infinity
+        assert mod.get_nan_f64(dec_empty) == :nan
+        assert mod.get_finite_f32(dec_empty) == 1.5
+        assert mod.get_finite_f64(dec_empty) == -2.25
+        assert mod.get_host(dec_empty) == "localhost\n\"世界\"\t\\"
+        assert mod.get_magic(dec_empty) == expected_magic
+        assert mod.has_color?(dec_empty) == false
+        assert mod.get_color(dec_empty) == 1
+        assert mod.get_explicit_color(dec_empty) == 2
+        assert mod.get_mode(dec_empty) == 7
+
+        # 2. Opaque getters on empty bytes resolve absent fields to declared defaults
+        empty_op = op_mod.new(<<>>)
+        assert op_mod.has_timeout_ms?(empty_op) == false
+        assert op_mod.get_timeout_ms(empty_op) == 5000
+        assert op_mod.has_enabled?(empty_op) == false
+        assert op_mod.get_enabled(empty_op) == true
+        assert <<op_mod.get_neg_zero_f32(empty_op)::little-float-32>> == <<0, 0, 0, 128>>
+
+        assert <<op_mod.get_neg_zero_f64(empty_op)::little-float-64>> ==
+                 <<0, 0, 0, 0, 0, 0, 0, 128>>
+
+        assert op_mod.get_pos_inf_f64(empty_op) == :infinity
+        assert op_mod.get_neg_inf_f64(empty_op) == :neg_infinity
+        assert op_mod.get_nan_f64(empty_op) == :nan
+        assert op_mod.get_host(empty_op) == "localhost\n\"世界\"\t\\"
+        assert op_mod.get_magic(empty_op) == expected_magic
+        assert op_mod.has_color?(empty_op) == false
+        assert op_mod.get_color(empty_op) == 1
+        assert op_mod.get_explicit_color(empty_op) == 2
+        assert op_mod.get_mode(empty_op) == 7
+
+        # 3. Present fields equal to declared default ARE emitted on wire and preserve presence
+        equal_to_def =
+          struct(mod,
+            timeout_ms: 5000,
+            enabled: true,
+            neg_zero_f32: -0.0,
+            neg_zero_f64: -0.0,
+            pos_inf_f64: :infinity,
+            neg_inf_f64: :neg_infinity,
+            nan_f64: :nan,
+            host: "localhost\n\"世界\"\t\\",
+            magic: expected_magic,
+            color: 1,
+            explicit_color: 2,
+            mode: 7
+          )
+
+        eq_bin = mod.encode(equal_to_def)
+        assert byte_size(eq_bin) > 0
+        assert {:ok, eq_dec} = mod.decode(eq_bin)
+        assert mod.has_timeout_ms?(eq_dec) == true
+        assert mod.get_timeout_ms(eq_dec) == 5000
+        assert mod.has_enabled?(eq_dec) == true
+        assert mod.get_enabled(eq_dec) == true
+        assert mod.has_neg_zero_f32?(eq_dec) == true
+        assert <<mod.get_neg_zero_f32(eq_dec)::little-float-32>> == <<0, 0, 0, 128>>
+        assert mod.has_neg_zero_f64?(eq_dec) == true
+        assert <<mod.get_neg_zero_f64(eq_dec)::little-float-64>> == <<0, 0, 0, 0, 0, 0, 0, 128>>
+        assert mod.has_color?(eq_dec) == true
+        assert mod.get_color(eq_dec) == 1
+        # Absent fields in eq_bin reset to absent (nil) with declared defaults via getters
+        assert mod.has_offset?(eq_dec) == false
+        assert mod.get_offset(eq_dec) == -42
+
+        # 4. Present explicit 0 / false / +0.0 / "" / <<>> emit on wire and override non-zero defaults
+        explicit_zeros =
+          struct(mod,
+            timeout_ms: 0,
+            enabled: false,
+            neg_zero_f32: 0.0,
+            neg_zero_f64: 0.0,
+            host: "",
+            magic: <<>>,
+            color: 0,
+            explicit_color: 0,
+            mode: 0
+          )
+
+        z_bin = mod.encode(explicit_zeros)
+        assert byte_size(z_bin) > 0
+        assert {:ok, z_dec} = mod.decode(z_bin)
+        assert mod.has_timeout_ms?(z_dec) == true
+        assert mod.get_timeout_ms(z_dec) == 0
+        assert mod.has_enabled?(z_dec) == true
+        assert mod.get_enabled(z_dec) == false
+        assert mod.has_neg_zero_f32?(z_dec) == true
+        assert <<mod.get_neg_zero_f32(z_dec)::little-float-32>> == <<0, 0, 0, 0>>
+        assert mod.has_neg_zero_f64?(z_dec) == true
+        assert <<mod.get_neg_zero_f64(z_dec)::little-float-64>> == <<0, 0, 0, 0, 0, 0, 0, 0>>
+        assert mod.has_host?(z_dec) == true
+        assert mod.get_host(z_dec) == ""
+        assert mod.has_magic?(z_dec) == true
+        assert mod.get_magic(z_dec) == <<>>
+        assert mod.has_color?(z_dec) == true
+        assert mod.get_color(z_dec) == 0
+
+        # Opaque reads present explicit zeros/+0.0/false and reverts to defaults when cleared to nil
+        z_op = op_mod.new(z_bin)
+        assert op_mod.has_timeout_ms?(z_op) == true
+        assert op_mod.get_timeout_ms(z_op) == 0
+        assert op_mod.has_enabled?(z_op) == true
+        assert op_mod.get_enabled(z_op) == false
+        assert <<op_mod.get_neg_zero_f64(z_op)::little-float-64>> == <<0, 0, 0, 0, 0, 0, 0, 0>>
+        assert op_mod.has_color?(z_op) == true
+        assert op_mod.get_color(z_op) == 0
+
+        cleared_op =
+          z_op
+          |> op_mod.set_timeout_ms(nil)
+          |> op_mod.set_enabled(nil)
+          |> op_mod.set_neg_zero_f64(nil)
+          |> op_mod.set_color(nil)
+
+        assert op_mod.has_timeout_ms?(cleared_op) == false
+        assert op_mod.get_timeout_ms(cleared_op) == 5000
+        assert op_mod.has_enabled?(cleared_op) == false
+        assert op_mod.get_enabled(cleared_op) == true
+
+        assert <<op_mod.get_neg_zero_f64(cleared_op)::little-float-64>> ==
+                 <<0, 0, 0, 0, 0, 0, 0, 128>>
+
+        assert op_mod.has_color?(cleared_op) == false
+        assert op_mod.get_color(cleared_op) == 1
+
+        spliced = op_mod.marshal!(cleared_op)
+        assert {:ok, s_dec} = mod.decode(spliced)
+        assert mod.has_timeout_ms?(s_dec) == false
+        assert mod.get_timeout_ms(s_dec) == 5000
+        assert mod.has_enabled?(s_dec) == false
+        assert mod.get_enabled(s_dec) == true
+        assert mod.has_neg_zero_f64?(s_dec) == false
+        assert <<mod.get_neg_zero_f64(s_dec)::little-float-64>> == <<0, 0, 0, 0, 0, 0, 0, 128>>
+        assert mod.has_color?(s_dec) == false
+        assert mod.get_color(s_dec) == 1
+        # Untouched field in z_bin remained present
+        assert mod.has_host?(s_dec) == true
+        assert mod.get_host(s_dec) == ""
+      end
+    end
   end
 
   describe "proto3 optional and oneof feature inheritance" do
@@ -1028,147 +1631,6 @@ defmodule OmniBuf.EditionsTest do
         assert resp.minimum_edition == 1000
         assert resp.maximum_edition == 1002
       end
-    end
-
-    test "rejects closed enums (declared, inherited, cross-file Editions, and cross-file proto2)" do
-      # 1. Directly declared CLOSED enum
-      fds1 =
-        compile_proto_to_fds!(%{
-          "closed_decl.proto" => """
-          edition = "2023";
-          package c1;
-          enum ClosedE {
-            option features.enum_type = CLOSED;
-            CLOSED_E_ZERO = 0;
-          }
-          message M { ClosedE e = 1; }
-          """
-        })
-
-      resp1 =
-        Generator.generate(%CodeGeneratorRequest{
-          file_to_generate: ["closed_decl.proto"],
-          proto_file: fds1
-        })
-
-      assert resp1.error =~ "CLOSED"
-
-      # 2. File-level CLOSED enum inherited by enum
-      fds2 =
-        compile_proto_to_fds!(%{
-          "closed_file.proto" => """
-          edition = "2023";
-          package c2;
-          option features.enum_type = CLOSED;
-          enum InheritedClosed {
-            INHERITED_CLOSED_ZERO = 0;
-          }
-          """
-        })
-
-      resp2 =
-        Generator.generate(%CodeGeneratorRequest{
-          file_to_generate: ["closed_file.proto"],
-          proto_file: fds2
-        })
-
-      assert resp2.error =~ "CLOSED"
-
-      # 3. File-level CLOSED overridden to OPEN on enum IS allowed
-      fds_open_override =
-        compile_proto_to_fds!(%{
-          "open_override.proto" => """
-          edition = "2023";
-          package c2ok;
-          option features.enum_type = CLOSED;
-          enum OpenOverride {
-            option features.enum_type = OPEN;
-            OPEN_OVERRIDE_ZERO = 0;
-          }
-          message M { OpenOverride e = 1; }
-          """
-        })
-
-      resp_ok =
-        Generator.generate(%CodeGeneratorRequest{
-          file_to_generate: ["open_override.proto"],
-          proto_file: fds_open_override
-        })
-
-      assert resp_ok.error == nil
-
-      # 4. Cross-file closed enum in Editions (singular and map value)
-      fds3 =
-        compile_proto_to_fds!(%{
-          "dep_closed.proto" => """
-          edition = "2023";
-          package depc;
-          enum ForeignClosed {
-            option features.enum_type = CLOSED;
-            FOREIGN_CLOSED_ZERO = 0;
-          }
-          """,
-          "use_closed.proto" => """
-          edition = "2023";
-          package usec;
-          import "dep_closed.proto";
-          message M {
-            depc.ForeignClosed e = 1;
-          }
-          """,
-          "use_closed_map.proto" => """
-          edition = "2023";
-          package usecm;
-          import "dep_closed.proto";
-          message M {
-            map<string, depc.ForeignClosed> m = 1;
-          }
-          """
-        })
-
-      resp3 =
-        Generator.generate(%CodeGeneratorRequest{
-          file_to_generate: ["use_closed.proto"],
-          proto_file: fds3
-        })
-
-      assert resp3.error =~ "closed enum"
-
-      resp3_map =
-        Generator.generate(%CodeGeneratorRequest{
-          file_to_generate: ["use_closed_map.proto"],
-          proto_file: fds3
-        })
-
-      assert resp3_map.error =~ "closed enum"
-
-      # 5. Cross-file proto2 enum (closed by proto2 semantics) referenced from Editions
-      fds4 =
-        compile_proto_to_fds!(%{
-          "p2_enum.proto" => """
-          syntax = "proto2";
-          package p2e;
-          enum LegacyClosed {
-            LEGACY_CLOSED_ZERO = 0;
-          }
-          """,
-          "ed_uses_p2.proto" => """
-          edition = "2023";
-          package edp2;
-          import "p2_enum.proto";
-          message M {
-            p2e.LegacyClosed e = 1;
-          }
-          """
-        })
-
-      resp4 =
-        Generator.generate(%CodeGeneratorRequest{
-          file_to_generate: ["ed_uses_p2.proto"],
-          proto_file: fds4
-        })
-
-      assert resp4.error =~ "closed enum"
     end
 
     test "rejects field_presence = LEGACY_REQUIRED" do
@@ -1278,59 +1740,35 @@ defmodule OmniBuf.EditionsTest do
       assert resp_ok.error == nil
     end
 
-    test "rejects custom non-zero defaults in Editions" do
-      cases = [
-        {"def_int.proto",
-         """
-         edition = "2023";
-         package d1;
-         message M { int32 x = 1 [default = 5]; }
-         """},
-        {"def_bool.proto",
-         """
-         edition = "2023";
-         package d2;
-         message M { bool b = 1 [default = true]; }
-         """},
-        {"def_str.proto",
-         """
-         edition = "2023";
-         package d3;
-         message M { string s = 1 [default = "abc"]; }
-         """},
-        {"def_neg_zero.proto",
-         """
-         edition = "2023";
-         package d4;
-         message M { float f = 1 [default = -0.0]; }
-         """},
-        {"def_float.proto",
-         """
-         edition = "2023";
-         package d5;
-         message M { double d = 1 [default = 1.5]; }
-         """},
-        {"def_enum.proto",
-         """
-         edition = "2023";
-         package d6;
-         enum E { E_ZERO = 0; E_ONE = 1; }
-         message M { E e = 1 [default = E_ONE]; }
-         """}
-      ]
+    test "rejects malformed default values in synthetic Editions descriptors" do
+      bad_req = %CodeGeneratorRequest{
+        file_to_generate: ["bad_def.proto"],
+        proto_file: [
+          %FileDescriptorProto{
+            name: "bad_def.proto",
+            package: "bd",
+            syntax: "editions",
+            edition: :EDITION_2023,
+            message_type: [
+              %DescriptorProto{
+                name: "M",
+                field: [
+                  %FieldDescriptorProto{
+                    name: "x",
+                    number: 1,
+                    label: :LABEL_OPTIONAL,
+                    type: :TYPE_INT32,
+                    default_value: "not_an_int"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
 
-      for {name, src} <- cases do
-        fds = compile_proto_to_fds!(%{name => src})
-
-        resp =
-          Generator.generate(%CodeGeneratorRequest{
-            file_to_generate: [name],
-            proto_file: fds
-          })
-
-        assert resp.error =~ "custom non-zero default",
-               "expected custom non-zero default rejection for #{name}, got: #{inspect(resp.error)}"
-      end
+      resp = Generator.generate(bad_req)
+      assert resp.error =~ "invalid default"
     end
 
     test "rejects non-option extensions in Editions and allows custom option extensions" do

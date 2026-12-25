@@ -62,11 +62,18 @@ defmodule OmniBuf.Schema do
         resolved_type = resolve_type(type, env)
         optional = Keyword.get(opts, :optional, false)
 
-        default =
+        absent_default =
           if Keyword.has_key?(opts, :default) do
             Keyword.fetch!(opts, :default)
           else
-            if optional, do: nil, else: Codec.default_value(resolved_type)
+            Codec.default_value(resolved_type)
+          end
+
+        struct_default =
+          if optional do
+            nil
+          else
+            absent_default
           end
 
         wire_name = Keyword.get(opts, :wire_name, Atom.to_string(name))
@@ -76,7 +83,8 @@ defmodule OmniBuf.Schema do
           number: num,
           name: name,
           type: resolved_type,
-          default: default,
+          default: struct_default,
+          absent_default: absent_default,
           wire_name: wire_name,
           emit_empty: emit_empty,
           optional: optional
@@ -153,6 +161,7 @@ defmodule OmniBuf.Schema do
         end)
 
     meta_children_ast = gen_meta_children(fields, oneofs)
+    getter_defs = Enum.map(fields, &gen_field_getters/1) ++ Enum.map(oneofs, &gen_oneof_getters/1)
 
     quote do
       defstruct unquote(Macro.escape(struct_fields))
@@ -165,6 +174,8 @@ defmodule OmniBuf.Schema do
 
       @doc false
       def __omnibuf_name__, do: unquote(schema_name)
+
+      unquote_splicing(getter_defs)
 
       @doc false
       def encode_iodata_elixir(%__MODULE__{} = msg) do
@@ -508,6 +519,64 @@ defmodule OmniBuf.Schema do
 
   defp default_name(mod) do
     mod |> Module.split() |> List.last()
+  end
+
+  defp gen_field_getters(%{name: name, optional: true, absent_default: absent_default}) do
+    getter = :"get_#{name}"
+    has_fn = :"has_#{name}?"
+
+    quote do
+      def unquote(getter)(%__MODULE__{} = msg) do
+        case Map.fetch!(msg, unquote(name)) do
+          nil -> unquote(Macro.escape(absent_default))
+          val -> val
+        end
+      end
+
+      def unquote(has_fn)(%__MODULE__{} = msg) do
+        Map.fetch!(msg, unquote(name)) != nil
+      end
+    end
+  end
+
+  defp gen_field_getters(%{name: name, type: {:message, _}}) do
+    getter = :"get_#{name}"
+    has_fn = :"has_#{name}?"
+
+    quote do
+      def unquote(getter)(%__MODULE__{} = msg) do
+        Map.fetch!(msg, unquote(name))
+      end
+
+      def unquote(has_fn)(%__MODULE__{} = msg) do
+        Map.fetch!(msg, unquote(name)) != nil
+      end
+    end
+  end
+
+  defp gen_field_getters(%{name: name}) do
+    getter = :"get_#{name}"
+
+    quote do
+      def unquote(getter)(%__MODULE__{} = msg) do
+        Map.fetch!(msg, unquote(name))
+      end
+    end
+  end
+
+  defp gen_oneof_getters(%{name: name}) do
+    getter = :"get_#{name}"
+    has_fn = :"has_#{name}?"
+
+    quote do
+      def unquote(getter)(%__MODULE__{} = msg) do
+        Map.fetch!(msg, unquote(name))
+      end
+
+      def unquote(has_fn)(%__MODULE__{} = msg) do
+        Map.fetch!(msg, unquote(name)) != nil
+      end
+    end
   end
 
   defp resolve_type({:array, inner}, env), do: {:array, resolve_type(inner, env)}

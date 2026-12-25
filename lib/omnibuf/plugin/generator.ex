@@ -263,10 +263,15 @@ defmodule OmniBuf.Plugin.Generator do
 
     field_lines =
       Enum.map(fields, fn f ->
-        if f.kind == :scalar and f.optional do
-          "  field #{f.number}, :#{f.name}, #{f.schema_type_code}, optional: true"
-        else
-          "  field #{f.number}, :#{f.name}, #{f.schema_type_code}"
+        cond do
+          f.kind == :scalar and f.optional and f.has_custom_default ->
+            "  field #{f.number}, :#{f.name}, #{f.schema_type_code}, optional: true, default: #{f.default_code}"
+
+          f.kind == :scalar and f.optional ->
+            "  field #{f.number}, :#{f.name}, #{f.schema_type_code}, optional: true"
+
+          true ->
+            "  field #{f.number}, :#{f.name}, #{f.schema_type_code}"
         end
       end)
 
@@ -361,6 +366,50 @@ defmodule OmniBuf.Plugin.Generator do
          number: num,
          name: name,
          scalar_type: :bool,
+         optional: true,
+         has_custom_default: true,
+         default_code: def_code
+       }) do
+    """
+      def get_#{name}(%__MODULE__{dirty_values: dv, data: data}) do
+        case Map.fetch(dv, #{num}) do
+          {:ok, nil} ->
+            #{def_code}
+
+          {:ok, v} ->
+            v
+
+          :error ->
+            case Opaque.find_last(data, #{num}, :bool) do
+              {:ok, {:found, wt, _rest}} -> wt == 3
+              _ -> #{def_code}
+            end
+        end
+      end
+
+      def has_#{name}?(%__MODULE__{dirty_values: dv, data: data}) do
+        case Map.fetch(dv, #{num}) do
+          {:ok, nil} ->
+            false
+
+          {:ok, _} ->
+            true
+
+          :error ->
+            case Opaque.find_last(data, #{num}, :bool) do
+              {:ok, {:found, _wt, _rest}} -> true
+              _ -> false
+            end
+        end
+      end
+    """
+  end
+
+  defp gen_opaque_getter(%{
+         kind: :scalar,
+         number: num,
+         name: name,
+         scalar_type: :bool,
          optional: true
        }) do
     """
@@ -377,7 +426,21 @@ defmodule OmniBuf.Plugin.Generator do
         end
       end
 
-      def has_#{name}?(%__MODULE__{} = op), do: get_#{name}(op) != nil
+      def has_#{name}?(%__MODULE__{dirty_values: dv, data: data}) do
+        case Map.fetch(dv, #{num}) do
+          {:ok, nil} ->
+            false
+
+          {:ok, _} ->
+            true
+
+          :error ->
+            case Opaque.find_last(data, #{num}, :bool) do
+              {:ok, {:found, _wt, _rest}} -> true
+              _ -> false
+            end
+        end
+      end
     """
   end
 
@@ -391,6 +454,57 @@ defmodule OmniBuf.Plugin.Generator do
           :error ->
             case Opaque.find_last(data, #{num}, :bool) do
               {:ok, {:found, wt, _rest}} -> wt == 3
+              _ -> false
+            end
+        end
+      end
+    """
+  end
+
+  defp gen_opaque_getter(%{
+         kind: :scalar,
+         number: num,
+         name: name,
+         scalar_type: st,
+         wire_type: wt,
+         optional: true,
+         has_custom_default: true,
+         default_code: def_code
+       }) do
+    """
+      def get_#{name}(%__MODULE__{dirty_values: dv, data: data}) do
+        case Map.fetch(dv, #{num}) do
+          {:ok, nil} ->
+            #{def_code}
+
+          {:ok, v} ->
+            v
+
+          :error ->
+            case Opaque.find_last(data, #{num}, #{wt}) do
+              {:ok, {:found, #{wt}, rest}} ->
+                case Codec.decode_element(#{inspect(st)}, rest, 0) do
+                  {:ok, v, _tail} -> v
+                  _ -> #{def_code}
+                end
+
+              _ ->
+                #{def_code}
+            end
+        end
+      end
+
+      def has_#{name}?(%__MODULE__{dirty_values: dv, data: data}) do
+        case Map.fetch(dv, #{num}) do
+          {:ok, nil} ->
+            false
+
+          {:ok, _} ->
+            true
+
+          :error ->
+            case Opaque.find_last(data, #{num}, #{wt}) do
+              {:ok, {:found, #{wt}, _rest}} -> true
               _ -> false
             end
         end
@@ -426,7 +540,21 @@ defmodule OmniBuf.Plugin.Generator do
         end
       end
 
-      def has_#{name}?(%__MODULE__{} = op), do: get_#{name}(op) != nil
+      def has_#{name}?(%__MODULE__{dirty_values: dv, data: data}) do
+        case Map.fetch(dv, #{num}) do
+          {:ok, nil} ->
+            false
+
+          {:ok, _} ->
+            true
+
+          :error ->
+            case Opaque.find_last(data, #{num}, #{wt}) do
+              {:ok, {:found, #{wt}, _rest}} -> true
+              _ -> false
+            end
+        end
+      end
     """
   end
 
@@ -902,14 +1030,21 @@ defmodule OmniBuf.Plugin.Generator do
       true ->
         st = scalar_atom(f.type)
         wt = OmniBuf.Codec.wire_type_for(st)
-        def_code = inspect(OmniBuf.Codec.default_value(st))
         optional? = explicit_scalar_presence?(f, msg_full_name, ctx)
+
+        {:ok, resolved_default} = Editions.resolve_field_default(f, Map.get(ctx, :enum_info, %{}))
+        def_code = inspect(resolved_default, limit: :infinity, printable_limit: :infinity)
+
+        has_custom_default? =
+          optional? and
+            (f.default_value != nil or not Editions.type_zero_default?(st, resolved_default))
 
         %{
           kind: :scalar,
           number: f.number,
           name: f.name,
           optional: optional?,
+          has_custom_default: has_custom_default?,
           scalar_type: st,
           wire_type: wt,
           default_code: def_code,

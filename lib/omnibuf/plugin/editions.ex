@@ -39,18 +39,23 @@ defmodule OmniBuf.Plugin.Editions do
                               "google.protobuf.FeatureSet"
                             ])
 
-  @integer_field_types [
-    :TYPE_INT32,
-    :TYPE_INT64,
-    :TYPE_UINT32,
-    :TYPE_UINT64,
-    :TYPE_SINT32,
-    :TYPE_SINT64,
-    :TYPE_FIXED32,
-    :TYPE_FIXED64,
-    :TYPE_SFIXED32,
-    :TYPE_SFIXED64
-  ]
+  alias OmniBuf.{Codec, Wire}
+
+  @signed_int_bounds %{
+    TYPE_INT32: {-2_147_483_648, 2_147_483_647},
+    TYPE_SINT32: {-2_147_483_648, 2_147_483_647},
+    TYPE_SFIXED32: {-2_147_483_648, 2_147_483_647},
+    TYPE_INT64: {-9_223_372_036_854_775_808, 9_223_372_036_854_775_807},
+    TYPE_SINT64: {-9_223_372_036_854_775_808, 9_223_372_036_854_775_807},
+    TYPE_SFIXED64: {-9_223_372_036_854_775_808, 9_223_372_036_854_775_807}
+  }
+
+  @unsigned_int_bounds %{
+    TYPE_UINT32: {0, 4_294_967_295},
+    TYPE_FIXED32: {0, 4_294_967_295},
+    TYPE_UINT64: {0, 18_446_744_073_709_551_615},
+    TYPE_FIXED64: {0, 18_446_744_073_709_551_615}
+  }
 
   @float_field_types [:TYPE_FLOAT, :TYPE_DOUBLE]
 
@@ -122,7 +127,7 @@ defmodule OmniBuf.Plugin.Editions do
 
   @doc """
   Builds a global map of enum metadata across all files in `proto_files`:
-  `%{".pkg.EnumName" => %{closed?: boolean(), zero_names: MapSet.t()}}`.
+  `%{".pkg.EnumName" => %{closed?: boolean(), first_number: integer(), values_by_name: map()}}`.
   """
   @spec build_enum_info([FileDescriptorProto.t()]) :: map()
   def build_enum_info(proto_files) do
@@ -203,13 +208,15 @@ defmodule OmniBuf.Plugin.Editions do
   end
 
   defp enum_entry(%EnumDescriptorProto{value: values}, closed?) do
-    zero_names =
-      values
-      |> Enum.filter(&(&1.number == 0))
-      |> Enum.map(& &1.name)
-      |> MapSet.new()
+    first_number =
+      case values do
+        [first | _] -> first.number
+        [] -> 0
+      end
 
-    %{closed?: closed?, zero_names: zero_names}
+    values_by_name = Map.new(values, fn v -> {v.name, v.number} end)
+
+    %{closed?: closed?, first_number: first_number, values_by_name: values_by_name}
   end
 
   defp safe_merge_features(parent, fs) do
@@ -295,7 +302,7 @@ defmodule OmniBuf.Plugin.Editions do
 
   @doc """
   Validates a target `FileDescriptorProto` and returns its resolved file context:
-  `%{mode: :proto2 | :proto3 | {:editions, integer()}, field_features: %{{msg_full_name, field_number} => map()}}`.
+  `%{mode: :proto2 | :proto3 | {:editions, integer()}, field_features: %{{msg_full_name, field_number} => map()}, enum_info: map()}`.
   """
   @spec validate_and_resolve_file(FileDescriptorProto.t(), map(), map()) ::
           {:ok, map()} | {:error, String.t()}
@@ -317,11 +324,16 @@ defmodule OmniBuf.Plugin.Editions do
                  map_entries,
                  %{}
                ) do
-          {:ok, %{mode: {:editions, ed}, field_features: field_features}}
+          {:ok,
+           %{
+             mode: {:editions, ed},
+             field_features: field_features,
+             enum_info: enum_info
+           }}
         end
 
       {:ok, mode} ->
-        {:ok, %{mode: mode, field_features: %{}}}
+        {:ok, %{mode: mode, field_features: %{}, enum_info: enum_info}}
 
       {:error, _} = err ->
         err
@@ -348,16 +360,12 @@ defmodule OmniBuf.Plugin.Editions do
 
   defp validate_enums(file_name, prefix, enums, parent_features) do
     Enum.reduce_while(enums, :ok, fn %EnumDescriptorProto{} = e, :ok ->
-      with {:ok, ef} <- merge_features(parent_features, e.options && e.options.features) do
-        if ef.enum_type == :CLOSED do
-          {:halt,
-           {:error,
-            "file #{file_name}: closed enum #{prefix}.#{e.name} (enum_type = CLOSED) is not supported by OmniBuf"}}
-        else
+      case merge_features(parent_features, e.options && e.options.features) do
+        {:ok, _ef} ->
           {:cont, :ok}
-        end
-      else
-        {:error, msg} -> {:halt, {:error, "file #{file_name}: enum #{prefix}.#{e.name}: #{msg}"}}
+
+        {:error, msg} ->
+          {:halt, {:error, "file #{file_name}: enum #{prefix}.#{e.name}: #{msg}"}}
       end
     end)
   end
@@ -532,15 +540,13 @@ defmodule OmniBuf.Plugin.Editions do
                {:ok, kf_feat} <- merge_features(map_base_feat, kf.options && kf.options.features),
                {:ok, vf_feat} <- merge_features(map_base_feat, vf.options && vf.options.features),
                :ok <- validate_utf8(file_name, "#{field_label}.key", kf, kf_feat),
-               :ok <- validate_utf8(file_name, "#{field_label}.value", vf, vf_feat),
-               :ok <- validate_enum_ref(file_name, "#{field_label}.value", vf, vf_feat, enum_info) do
+               :ok <- validate_utf8(file_name, "#{field_label}.value", vf, vf_feat) do
             {:ok, ff}
           end
 
         true ->
           with :ok <- validate_presence(file_name, field_label, f, ff),
                :ok <- validate_utf8(file_name, field_label, f, ff),
-               :ok <- validate_enum_ref(file_name, field_label, f, ff, enum_info),
                :ok <- validate_default(file_name, field_label, f, enum_info) do
             {:ok, ff}
           end
@@ -576,94 +582,325 @@ defmodule OmniBuf.Plugin.Editions do
 
   defp validate_utf8(_file_name, _field_label, _f, _ff), do: :ok
 
-  defp validate_enum_ref(
-         file_name,
-         field_label,
-         %FieldDescriptorProto{type: :TYPE_ENUM, type_name: tn},
-         ff,
-         enum_info
-       ) do
-    norm_tn = normalize_type_name(tn)
-
-    case Map.get(enum_info, norm_tn) do
-      %{closed?: true} ->
-        {:error,
-         "file #{file_name}: enum field #{field_label} references closed enum #{tn}, which is not supported by OmniBuf"}
-
-      %{closed?: false} ->
-        :ok
-
-      nil ->
-        if ff.enum_type == :CLOSED do
-          {:error,
-           "file #{file_name}: enum field #{field_label} uses enum_type = CLOSED, which is not supported by OmniBuf"}
-        else
-          :ok
-        end
-    end
-  end
-
-  defp validate_enum_ref(_file_name, _field_label, _f, _ff, _enum_info), do: :ok
-
   defp validate_default(_file_name, _field_label, %FieldDescriptorProto{default_value: nil}, _ei),
     do: :ok
 
   defp validate_default(file_name, field_label, %FieldDescriptorProto{} = f, enum_info) do
-    if zero_default?(f, enum_info) do
-      :ok
+    case parse_default_value(f, enum_info) do
+      {:ok, _val} ->
+        :ok
+
+      {:error, reason} ->
+        {:error,
+         "file #{file_name}: field #{field_label} has invalid default #{inspect(f.default_value)}: #{reason}"}
+    end
+  end
+
+  @doc """
+  Resolves the semantic default value for a scalar or enum `FieldDescriptorProto`.
+
+  Uses the explicit `[default = ...]` option when present; otherwise uses the first
+  declared enumerator for enum fields (which may be non-zero for closed enums) or
+  the standard zero value for scalar fields.
+  """
+  @spec resolve_field_default(FieldDescriptorProto.t(), map()) ::
+          {:ok, term()} | {:error, String.t()}
+  def resolve_field_default(%FieldDescriptorProto{default_value: nil, type: :TYPE_ENUM} = f, ei) do
+    case Map.get(ei, normalize_type_name(f.type_name)) do
+      %{first_number: first_number} -> {:ok, first_number}
+      nil -> {:ok, 0}
+    end
+  end
+
+  def resolve_field_default(%FieldDescriptorProto{default_value: nil, type: type}, _ei) do
+    {:ok, Codec.default_value(proto_scalar_atom(type))}
+  end
+
+  def resolve_field_default(%FieldDescriptorProto{} = f, ei) do
+    parse_default_value(f, ei)
+  end
+
+  @doc """
+  Parses an explicit `FieldDescriptorProto.default_value` string into an Elixir value.
+  """
+  @spec parse_default_value(FieldDescriptorProto.t(), map()) ::
+          {:ok, term()} | {:error, String.t()}
+  def parse_default_value(%FieldDescriptorProto{type: :TYPE_BOOL, default_value: "true"}, _ei),
+    do: {:ok, true}
+
+  def parse_default_value(%FieldDescriptorProto{type: :TYPE_BOOL, default_value: "false"}, _ei),
+    do: {:ok, false}
+
+  def parse_default_value(%FieldDescriptorProto{type: :TYPE_BOOL, default_value: raw}, _ei),
+    do: {:error, "expected \"true\" or \"false\", got #{inspect(raw)}"}
+
+  def parse_default_value(%FieldDescriptorProto{type: :TYPE_STRING, default_value: raw}, _ei)
+      when is_binary(raw) do
+    if String.valid?(raw) do
+      {:ok, raw}
     else
-      {:error,
-       "file #{file_name}: field #{field_label} has custom non-zero default #{inspect(f.default_value)}, which is not supported by OmniBuf"}
+      {:error, "string default is not valid UTF-8"}
     end
   end
 
-  defp zero_default?(%FieldDescriptorProto{type: t, default_value: ""}, _ei)
-       when t in [:TYPE_STRING, :TYPE_BYTES],
-       do: true
-
-  defp zero_default?(%FieldDescriptorProto{type: :TYPE_BOOL, default_value: "false"}, _ei),
-    do: true
-
-  defp zero_default?(%FieldDescriptorProto{type: t, default_value: raw}, _ei)
-       when t in @integer_field_types do
-    case Integer.parse(String.trim(raw)) do
-      {0, ""} -> true
-      _ -> false
-    end
+  def parse_default_value(%FieldDescriptorProto{type: :TYPE_BYTES, default_value: raw}, _ei)
+      when is_binary(raw) do
+    unescape_c_bytes(raw)
   end
 
-  defp zero_default?(%FieldDescriptorProto{type: t, default_value: raw}, _ei)
-       when t in @float_field_types do
-    trimmed =
-      raw
-      |> String.trim()
-      |> String.trim_trailing("f")
-      |> String.trim_trailing("F")
+  def parse_default_value(
+        %FieldDescriptorProto{type: :TYPE_ENUM, type_name: tn, default_value: raw},
+        ei
+      )
+      when is_binary(raw) do
+    trimmed = String.trim(raw)
 
-    if String.starts_with?(trimmed, "-") do
-      false
-    else
-      case Float.parse(trimmed) do
-        {val, ""} -> <<val::little-float-64>> == <<0, 0, 0, 0, 0, 0, 0, 0>>
-        _ -> false
-      end
-    end
-  end
-
-  defp zero_default?(
-         %FieldDescriptorProto{type: :TYPE_ENUM, type_name: tn, default_value: raw},
-         ei
-       ) do
     case Map.get(ei, normalize_type_name(tn)) do
-      %{zero_names: zero_names} ->
-        MapSet.member?(zero_names, raw) or raw == "0"
+      %{values_by_name: values_by_name} ->
+        case Map.fetch(values_by_name, trimmed) do
+          {:ok, num} ->
+            {:ok, num}
+
+          :error ->
+            case Integer.parse(trimmed) do
+              {num, ""} -> {:ok, num}
+              _ -> {:error, "unknown enum value #{inspect(raw)} for #{tn}"}
+            end
+        end
 
       nil ->
-        raw == "0"
+        case Integer.parse(trimmed) do
+          {num, ""} -> {:ok, num}
+          _ -> {:error, "unknown enum type #{inspect(tn)} for default #{inspect(raw)}"}
+        end
     end
   end
 
-  defp zero_default?(_f, _ei), do: false
+  def parse_default_value(%FieldDescriptorProto{type: t, default_value: raw}, _ei)
+      when is_binary(raw) and is_map_key(@signed_int_bounds, t) do
+    {min_v, max_v} = Map.fetch!(@signed_int_bounds, t)
+
+    case Integer.parse(String.trim(raw)) do
+      {val, ""} when val >= min_v and val <= max_v -> {:ok, val}
+      {val, ""} -> {:error, "integer default #{val} out of range #{min_v}..#{max_v}"}
+      _ -> {:error, "malformed integer default #{inspect(raw)}"}
+    end
+  end
+
+  def parse_default_value(%FieldDescriptorProto{type: t, default_value: raw}, _ei)
+      when is_binary(raw) and is_map_key(@unsigned_int_bounds, t) do
+    {min_v, max_v} = Map.fetch!(@unsigned_int_bounds, t)
+
+    case Integer.parse(String.trim(raw)) do
+      {val, ""} when val >= min_v and val <= max_v -> {:ok, val}
+      {val, ""} -> {:error, "unsigned integer default #{val} out of range #{min_v}..#{max_v}"}
+      _ -> {:error, "malformed unsigned integer default #{inspect(raw)}"}
+    end
+  end
+
+  def parse_default_value(%FieldDescriptorProto{type: t, default_value: raw}, _ei)
+      when t in @float_field_types and is_binary(raw) do
+    parse_float_default(t, raw)
+  end
+
+  def parse_default_value(%FieldDescriptorProto{type: t}, _ei),
+    do: {:error, "unsupported default value for field type #{inspect(t)}"}
+
+  @doc """
+  Parses a Protobuf float/double default string (including `"-0"`, `"-0.0"`,
+  `"inf"`, `"-inf"`, `"nan"`, and trailing `f`/`F`) into an Elixir float or
+  `:infinity` / `:neg_infinity` / `:nan`.
+  """
+  @spec parse_float_default(:TYPE_FLOAT | :TYPE_DOUBLE | :float | :double, String.t()) ::
+          {:ok, float() | :infinity | :neg_infinity | :nan} | {:error, String.t()}
+  def parse_float_default(type, raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+    lower = String.downcase(trimmed)
+
+    case lower do
+      s when s in ["inf", "+inf", "infinity", "+infinity"] ->
+        {:ok, :infinity}
+
+      s when s in ["-inf", "-infinity"] ->
+        {:ok, :neg_infinity}
+
+      s when s in ["nan", "+nan", "-nan"] ->
+        {:ok, :nan}
+
+      _ ->
+        numeric =
+          trimmed
+          |> String.trim_trailing("f")
+          |> String.trim_trailing("F")
+
+        case Float.parse(numeric) do
+          {val, ""} ->
+            {:ok, normalize_float_precision(type, val)}
+
+          _ ->
+            {:error, "malformed float default #{inspect(raw)}"}
+        end
+    end
+  end
+
+  defp normalize_float_precision(type, val) when type in [:TYPE_FLOAT, :float] do
+    case Wire.decode_float32(<<val::little-float-32>>) do
+      {:ok, f32, <<>>} -> f32
+    end
+  end
+
+  defp normalize_float_precision(_type, val), do: val
+
+  @doc """
+  Unescapes a Protobuf C-escaped `bytes` default value string into raw binary bytes.
+  """
+  @spec unescape_c_bytes(binary()) :: {:ok, binary()} | {:error, String.t()}
+  def unescape_c_bytes(raw) when is_binary(raw) do
+    do_unescape_c_bytes(raw, [])
+  end
+
+  defp do_unescape_c_bytes(<<>>, acc), do: {:ok, IO.iodata_to_binary(Enum.reverse(acc))}
+
+  defp do_unescape_c_bytes(<<?\\, ?a, rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [0x07 | acc])
+
+  defp do_unescape_c_bytes(<<?\\, ?b, rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [0x08 | acc])
+
+  defp do_unescape_c_bytes(<<?\\, ?f, rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [0x0C | acc])
+
+  defp do_unescape_c_bytes(<<?\\, ?n, rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [?\n | acc])
+
+  defp do_unescape_c_bytes(<<?\\, ?r, rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [?\r | acc])
+
+  defp do_unescape_c_bytes(<<?\\, ?t, rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [?\t | acc])
+
+  defp do_unescape_c_bytes(<<?\\, ?v, rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [0x0B | acc])
+
+  defp do_unescape_c_bytes(<<?\\, ?\\, rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [?\\ | acc])
+
+  defp do_unescape_c_bytes(<<?\\, ??, rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [?? | acc])
+
+  defp do_unescape_c_bytes(<<?\\, ?', rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [?' | acc])
+
+  defp do_unescape_c_bytes(<<?\\, ?", rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [?" | acc])
+
+  defp do_unescape_c_bytes(<<?\\, d1, d2, d3, rest::binary>>, acc)
+       when d1 in ?0..?7 and d2 in ?0..?7 and d3 in ?0..?7 do
+    val = (d1 - ?0) * 64 + (d2 - ?0) * 8 + (d3 - ?0)
+
+    if val <= 255 do
+      do_unescape_c_bytes(rest, [val | acc])
+    else
+      {:error, "octal escape \\#{<<d1, d2, d3>>} exceeds 0xFF"}
+    end
+  end
+
+  defp do_unescape_c_bytes(<<?\\, d1, d2, rest::binary>>, acc)
+       when d1 in ?0..?7 and d2 in ?0..?7 do
+    val = (d1 - ?0) * 8 + (d2 - ?0)
+    do_unescape_c_bytes(rest, [val | acc])
+  end
+
+  defp do_unescape_c_bytes(<<?\\, d1, rest::binary>>, acc) when d1 in ?0..?7 do
+    do_unescape_c_bytes(rest, [d1 - ?0 | acc])
+  end
+
+  defp do_unescape_c_bytes(<<?\\, x, h1, h2, rest::binary>>, acc)
+       when x in [?x, ?X] and
+              (h1 in ?0..?9 or h1 in ?a..?f or h1 in ?A..?F) and
+              (h2 in ?0..?9 or h2 in ?a..?f or h2 in ?A..?F) do
+    val = hex_val(h1) * 16 + hex_val(h2)
+    do_unescape_c_bytes(rest, [val | acc])
+  end
+
+  defp do_unescape_c_bytes(<<?\\, x, h1, rest::binary>>, acc)
+       when x in [?x, ?X] and (h1 in ?0..?9 or h1 in ?a..?f or h1 in ?A..?F) do
+    do_unescape_c_bytes(rest, [hex_val(h1) | acc])
+  end
+
+  defp do_unescape_c_bytes(<<?\\, ?u, hex::binary-size(4), rest::binary>>, acc) do
+    case Integer.parse(hex, 16) do
+      {cp, ""} -> do_unescape_c_bytes(rest, [<<cp::utf8>> | acc])
+      _ -> {:error, "invalid \\u escape: \\u#{hex}"}
+    end
+  end
+
+  defp do_unescape_c_bytes(<<?\\, ?U, hex::binary-size(8), rest::binary>>, acc) do
+    case Integer.parse(hex, 16) do
+      {cp, ""} -> do_unescape_c_bytes(rest, [<<cp::utf8>> | acc])
+      _ -> {:error, "invalid \\U escape: \\U#{hex}"}
+    end
+  end
+
+  defp do_unescape_c_bytes(<<?\\, _rest::binary>>, _acc),
+    do: {:error, "invalid C escape sequence in bytes default"}
+
+  defp do_unescape_c_bytes(<<byte, rest::binary>>, acc),
+    do: do_unescape_c_bytes(rest, [byte | acc])
+
+  defp hex_val(c) when c in ?0..?9, do: c - ?0
+  defp hex_val(c) when c in ?a..?f, do: c - ?a + 10
+  defp hex_val(c) when c in ?A..?F, do: c - ?A + 10
+
+  @doc """
+  Returns `true` if `val` is the canonical zero default for scalar type `st`
+  (distinguishing `-0.0`, `:infinity`, `:neg_infinity`, and `:nan` from `+0.0`).
+  """
+  @spec type_zero_default?(atom(), term()) :: boolean()
+  def type_zero_default?(:bool, false), do: true
+  def type_zero_default?(:string, ""), do: true
+  def type_zero_default?(:bytes, <<>>), do: true
+
+  def type_zero_default?(:float, v) when is_float(v),
+    do: <<v::little-float-32>> == <<0, 0, 0, 0>>
+
+  def type_zero_default?(:double, v) when is_float(v),
+    do: <<v::little-float-64>> == <<0, 0, 0, 0, 0, 0, 0, 0>>
+
+  def type_zero_default?(t, 0)
+      when t in [
+             :uint32,
+             :uint64,
+             :int32,
+             :int64,
+             :sint32,
+             :sint64,
+             :fixed32,
+             :fixed64,
+             :sfixed32,
+             :sfixed64,
+             :enum
+           ],
+      do: true
+
+  def type_zero_default?(_, _), do: false
+
+  defp proto_scalar_atom(:TYPE_UINT32), do: :uint32
+  defp proto_scalar_atom(:TYPE_UINT64), do: :uint64
+  defp proto_scalar_atom(:TYPE_INT32), do: :int32
+  defp proto_scalar_atom(:TYPE_INT64), do: :int64
+  defp proto_scalar_atom(:TYPE_SINT32), do: :sint32
+  defp proto_scalar_atom(:TYPE_SINT64), do: :sint64
+  defp proto_scalar_atom(:TYPE_ENUM), do: :enum
+  defp proto_scalar_atom(:TYPE_BOOL), do: :bool
+  defp proto_scalar_atom(:TYPE_FIXED32), do: :fixed32
+  defp proto_scalar_atom(:TYPE_FIXED64), do: :fixed64
+  defp proto_scalar_atom(:TYPE_SFIXED32), do: :sfixed32
+  defp proto_scalar_atom(:TYPE_SFIXED64), do: :sfixed64
+  defp proto_scalar_atom(:TYPE_FLOAT), do: :float
+  defp proto_scalar_atom(:TYPE_DOUBLE), do: :double
+  defp proto_scalar_atom(:TYPE_STRING), do: :string
+  defp proto_scalar_atom(:TYPE_BYTES), do: :bytes
 
   @doc false
   def normalize_type_name(nil), do: nil

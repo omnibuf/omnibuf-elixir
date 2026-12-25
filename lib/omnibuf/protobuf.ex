@@ -5,6 +5,7 @@ defmodule OmniBuf.Protobuf do
   """
 
   alias OmniBuf.{Codec, Error, SchemaMeta, Wire}
+  alias OmniBuf.Plugin.Editions
 
   @doc """
   Encodes a standard `elixir-protobuf` struct into OmniBuf wire bytes.
@@ -47,11 +48,88 @@ defmodule OmniBuf.Protobuf do
           "packet size #{byte_size(bin)} exceeds #{budget.max_message_bytes}"
         )
       else
-        case decode_into(bin, struct(mod), mod, 0, budget) do
+        case decode_into(bin, default_struct(mod), mod, 0, budget) do
           {:ok, msg, _budget} -> {:ok, msg}
           {:error, _} = err -> err
         end
       end
+    end
+  end
+
+  @doc """
+  Returns an `elixir-protobuf` struct of `mod` with all explicit-presence fields
+  set to `nil` (absent), even when those fields declare non-zero defaults.
+  """
+  @spec empty(module()) :: struct()
+  def empty(mod) when is_atom(mod) do
+    props = mod.__message_props__()
+    base = struct(mod)
+
+    Enum.reduce(props.field_props, base, fn {_fnum, fp}, acc ->
+      if fp.oneof == nil and explicit_presence_field?(props.syntax, fp) do
+        Map.put(acc, fp.name_atom, nil)
+      else
+        acc
+      end
+    end)
+  end
+
+  @doc """
+  Reads `field` from an `elixir-protobuf` struct, resolving absent (`nil`)
+  explicit-presence scalar and enum fields to their declared default (or
+  closed-enum first enumerator / type zero value).
+  """
+  @spec get_field(struct(), atom()) :: term()
+  def get_field(%mod{} = msg, field) when is_atom(field) do
+    props = mod.__message_props__()
+
+    case Map.fetch(props.field_tags, field) do
+      {:ok, fnum} ->
+        fp = Map.fetch!(props.field_props, fnum)
+
+        case fp.oneof do
+          nil ->
+            case Map.get(msg, fp.name_atom) do
+              nil -> resolve_pb_absent_default(fp)
+              val -> normalize_pb_field_value(fp, val)
+            end
+
+          idx ->
+            {oneof_key, _} = Enum.find(props.oneof, fn {_k, i} -> i == idx end)
+
+            case Map.get(msg, oneof_key) do
+              {^field, val} when not is_nil(val) -> normalize_pb_field_value(fp, val)
+              _ -> resolve_pb_absent_default(fp)
+            end
+        end
+
+      :error ->
+        Map.get(msg, field)
+    end
+  end
+
+  @doc """
+  Returns `true` if `field` is present (non-nil) on `msg`.
+  """
+  @spec has_field?(struct(), atom()) :: boolean()
+  def has_field?(%mod{} = msg, field) when is_atom(field) do
+    props = mod.__message_props__()
+
+    case Map.fetch(props.field_tags, field) do
+      {:ok, fnum} ->
+        fp = Map.fetch!(props.field_props, fnum)
+
+        case fp.oneof do
+          nil ->
+            Map.get(msg, fp.name_atom) != nil
+
+          idx ->
+            {oneof_key, _} = Enum.find(props.oneof, fn {_k, i} -> i == idx end)
+            match?({^field, val} when not is_nil(val), Map.get(msg, oneof_key))
+        end
+
+      :error ->
+        Map.get(msg, field) != nil
     end
   end
 
@@ -278,7 +356,96 @@ defmodule OmniBuf.Protobuf do
     Wire.encode_varint(Wire.encode_zigzag(Wire.narrow_int32(enum_to_int(enum_mod, val))))
   end
 
+  defp encode_pb_element(%{type: t}, val) when t in [:float, :double] do
+    Codec.encode_element(t, normalize_pb_float(t, val))
+  end
+
   defp encode_pb_element(%{type: t}, val), do: Codec.encode_element(t, val)
+
+  defp default_struct(mod) do
+    props = mod.__message_props__()
+    base = struct(mod)
+
+    Enum.reduce(props.field_props, base, fn {_fnum, fp}, acc ->
+      if fp.oneof != nil or fp.repeated? or fp.map? or fp.embedded? do
+        acc
+      else
+        case resolve_pb_decode_default(props.syntax, fp) do
+          {:override, val} -> Map.put(acc, fp.name_atom, val)
+          :keep -> acc
+        end
+      end
+    end)
+  end
+
+  defp resolve_pb_decode_default(_syntax, %{type: t, default: raw})
+       when t in [:float, :double] and is_binary(raw) do
+    {:override, normalize_pb_float(t, raw)}
+  end
+
+  defp resolve_pb_decode_default(_syntax, %{type: :float, default: val}) when is_number(val) do
+    {:override, normalize_pb_float(:float, val)}
+  end
+
+  defp resolve_pb_decode_default(
+         syntax,
+         %{enum?: true, default: nil, type: {:enum, enum_mod}} = fp
+       ) do
+    if explicit_presence_field?(syntax, fp) do
+      enum_props = enum_mod.__message_props__()
+
+      if not Map.has_key?(enum_props.field_props, 0) and enum_props.ordered_tags != [] do
+        {:override, enum_mod.key(hd(enum_props.ordered_tags))}
+      else
+        :keep
+      end
+    else
+      :keep
+    end
+  end
+
+  defp resolve_pb_decode_default(_syntax, _fp), do: :keep
+
+  defp resolve_pb_absent_default(%{default: def_val} = fp) when not is_nil(def_val) do
+    normalize_pb_field_value(fp, def_val)
+  end
+
+  defp resolve_pb_absent_default(%{embedded?: true}), do: nil
+  defp resolve_pb_absent_default(%{repeated?: true}), do: []
+  defp resolve_pb_absent_default(%{map?: true}), do: %{}
+
+  defp resolve_pb_absent_default(%{enum?: true, type: {:enum, enum_mod}}) do
+    enum_props = enum_mod.__message_props__()
+
+    cond do
+      Map.has_key?(enum_props.field_props, 0) -> enum_mod.key(0)
+      enum_props.ordered_tags != [] -> enum_mod.key(hd(enum_props.ordered_tags))
+      true -> 0
+    end
+  end
+
+  defp resolve_pb_absent_default(%{type: t}), do: Codec.default_value(t)
+
+  defp normalize_pb_field_value(%{type: t}, val) when t in [:float, :double] do
+    normalize_pb_float(t, val)
+  end
+
+  defp normalize_pb_field_value(_fp, val), do: val
+
+  defp normalize_pb_float(t, val) when is_binary(val) do
+    case Editions.parse_float_default(t, val) do
+      {:ok, parsed} -> parsed
+      {:error, _} -> raise ArgumentError, "invalid #{t} value: #{inspect(val)}"
+    end
+  end
+
+  defp normalize_pb_float(:float, val) when is_number(val) do
+    case Wire.decode_float32(<<val::little-float-32>>) do
+      {:ok, f32, <<>>} -> f32
+    end
+  end
+
+  defp normalize_pb_float(_t, val), do: val
 
   defp enum_to_int(_mod, n) when is_integer(n), do: n
   defp enum_to_int(mod, atom) when is_atom(atom), do: mod.value(atom)
@@ -468,7 +635,7 @@ defmodule OmniBuf.Protobuf do
 
       with {:ok, body, tail} <- Wire.decode_length_prefixed(rest),
            {:ok, sub, new_budget} <-
-             decode_into(body, existing || struct(fp.type), fp.type, depth + 1, budget) do
+             decode_into(body, existing || default_struct(fp.type), fp.type, depth + 1, budget) do
         {:ok, put_pb_field(acc, fp, sub, oneof_names), array_chunks, tail, new_budget}
       end
     end
@@ -570,7 +737,8 @@ defmodule OmniBuf.Protobuf do
       Error.parse(:max_depth_exceeded, "max container depth #{max_depth} exceeded")
     else
       with {:ok, body, tail} <- Wire.decode_length_prefixed(bin),
-           {:ok, sub, new_budget} <- decode_into(body, struct(mod), mod, depth + 1, budget) do
+           {:ok, sub, new_budget} <-
+             decode_into(body, default_struct(mod), mod, depth + 1, budget) do
         {:ok, sub, tail, new_budget}
       end
     end
