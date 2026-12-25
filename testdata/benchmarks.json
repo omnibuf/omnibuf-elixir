@@ -8,33 +8,33 @@
           "baseline": true,
           "highlight": true,
           "name": "OmniBuf (Rust NIF)",
-          "nsPerOp": 969,
-          "opsPerSec": 1031991,
+          "nsPerOp": 967,
+          "opsPerSec": 1034126,
           "wireBytes": 358
         },
         {
           "highlight": true,
           "name": "OmniBuf (Pure Elixir)",
-          "nsPerOp": 2315,
-          "opsPerSec": 431965,
+          "nsPerOp": 2275,
+          "opsPerSec": 439560,
           "wireBytes": 358
         },
         {
           "name": "OTP :json (stdlib)",
-          "nsPerOp": 3522,
-          "opsPerSec": 283929,
+          "nsPerOp": 3604,
+          "opsPerSec": 277469,
           "wireBytes": 803
         },
         {
           "name": "Jason (JSON)",
-          "nsPerOp": 4908,
-          "opsPerSec": 203748,
+          "nsPerOp": 4938,
+          "opsPerSec": 202511,
           "wireBytes": 803
         },
         {
           "name": "elixir-protobuf",
-          "nsPerOp": 6209,
-          "opsPerSec": 161056,
+          "nsPerOp": 5861,
+          "opsPerSec": 170619,
           "wireBytes": 341
         }
       ],
@@ -48,29 +48,29 @@
           "baseline": true,
           "highlight": true,
           "name": "OmniBuf (Rust NIF)",
-          "nsPerOp": 1557,
-          "opsPerSec": 642260
+          "nsPerOp": 1590,
+          "opsPerSec": 628930
         },
         {
           "highlight": true,
           "name": "OmniBuf (Pure Elixir)",
-          "nsPerOp": 4303,
-          "opsPerSec": 232396
+          "nsPerOp": 4332,
+          "opsPerSec": 230840
         },
         {
           "name": "elixir-protobuf",
-          "nsPerOp": 4307,
-          "opsPerSec": 232180
+          "nsPerOp": 4340,
+          "opsPerSec": 230414
         },
         {
           "name": "OTP :json (stdlib)",
-          "nsPerOp": 4531,
-          "opsPerSec": 220701
+          "nsPerOp": 4528,
+          "opsPerSec": 220848
         },
         {
           "name": "Jason (JSON)",
-          "nsPerOp": 5707,
-          "opsPerSec": 175223
+          "nsPerOp": 5731,
+          "opsPerSec": 174489
         }
       ],
       "title": "Full Message Decode Speed",
@@ -83,8 +83,8 @@
           "baseline": true,
           "highlight": true,
           "name": "OmniBuf (Rust NIF)",
-          "nsPerOp": 411,
-          "opsPerSec": 2433090
+          "nsPerOp": 408,
+          "opsPerSec": 2450980
         },
         {
           "highlight": true,
@@ -94,18 +94,18 @@
         },
         {
           "name": "elixir-protobuf",
-          "nsPerOp": 4333,
-          "opsPerSec": 230786
+          "nsPerOp": 4384,
+          "opsPerSec": 228102
         },
         {
           "name": "OTP :json (stdlib)",
-          "nsPerOp": 4645,
-          "opsPerSec": 215285
+          "nsPerOp": 4588,
+          "opsPerSec": 217959
         },
         {
           "name": "Jason (JSON)",
-          "nsPerOp": 5935,
-          "opsPerSec": 168491
+          "nsPerOp": 5783,
+          "opsPerSec": 172920
         }
       ],
       "title": "Read a Single Nested Field",
@@ -118,29 +118,29 @@
           "baseline": true,
           "highlight": true,
           "name": "OmniBuf (Rust NIF)",
-          "nsPerOp": 1242,
-          "opsPerSec": 805152
+          "nsPerOp": 1114,
+          "opsPerSec": 897666
         },
         {
           "highlight": true,
           "name": "OmniBuf (Pure Elixir)",
-          "nsPerOp": 4372,
-          "opsPerSec": 228728
+          "nsPerOp": 3545,
+          "opsPerSec": 282087
         },
         {
           "name": "OTP :json (stdlib)",
-          "nsPerOp": 9835,
-          "opsPerSec": 101677
+          "nsPerOp": 8380,
+          "opsPerSec": 119331
         },
         {
           "name": "elixir-protobuf",
-          "nsPerOp": 11408,
-          "opsPerSec": 87657
+          "nsPerOp": 10336,
+          "opsPerSec": 96749
         },
         {
           "name": "Jason (JSON)",
-          "nsPerOp": 12807,
-          "opsPerSec": 78082
+          "nsPerOp": 10890,
+          "opsPerSec": 91827
         }
       ],
       "title": "Selective Single-Field Mutation",
@@ -153,33 +153,33 @@
           "baseline": true,
           "highlight": true,
           "name": "OmniBuf (Rust NIF)",
-          "nsPerOp": 3276,
-          "opsPerSec": 305250,
+          "nsPerOp": 3037,
+          "opsPerSec": 329272,
           "wireBytes": 39250
         },
         {
           "highlight": true,
           "name": "OmniBuf (Pure Elixir)",
-          "nsPerOp": 3391,
-          "opsPerSec": 294898,
+          "nsPerOp": 3086,
+          "opsPerSec": 324044,
           "wireBytes": 39250
         },
         {
           "name": "OTP :json (stdlib)",
-          "nsPerOp": 34398,
-          "opsPerSec": 29071,
+          "nsPerOp": 31390,
+          "opsPerSec": 31857,
           "wireBytes": 39681
         },
         {
           "name": "Jason (JSON)",
-          "nsPerOp": 87209,
-          "opsPerSec": 11466,
+          "nsPerOp": 81396,
+          "opsPerSec": 12285,
           "wireBytes": 39681
         },
         {
           "name": "elixir-protobuf",
-          "nsPerOp": 114033,
-          "opsPerSec": 8769,
+          "nsPerOp": 105097,
+          "opsPerSec": 9515,
           "wireBytes": 39227
         }
       ],
@@ -193,29 +193,29 @@
           "baseline": true,
           "highlight": true,
           "name": "OmniBuf (Rust NIF)",
-          "nsPerOp": 5029,
-          "opsPerSec": 198846
+          "nsPerOp": 5157,
+          "opsPerSec": 193911
         },
         {
           "highlight": true,
           "name": "OmniBuf (Pure Elixir)",
-          "nsPerOp": 6442,
-          "opsPerSec": 155231
+          "nsPerOp": 6430,
+          "opsPerSec": 155520
         },
         {
           "name": "OTP :json (stdlib)",
-          "nsPerOp": 53080,
-          "opsPerSec": 18839
+          "nsPerOp": 53656,
+          "opsPerSec": 18637
         },
         {
           "name": "Jason (JSON)",
-          "nsPerOp": 85914,
-          "opsPerSec": 11639
+          "nsPerOp": 86120,
+          "opsPerSec": 11611
         },
         {
           "name": "elixir-protobuf",
-          "nsPerOp": 103810,
-          "opsPerSec": 9632
+          "nsPerOp": 101866,
+          "opsPerSec": 9816
         }
       ],
       "title": "Embedded Message Growth",
