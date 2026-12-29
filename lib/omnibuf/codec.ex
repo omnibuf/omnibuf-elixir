@@ -86,7 +86,19 @@ defmodule OmniBuf.Codec do
   def encode_element(:sfixed64, v), do: <<v::little-signed-64>>
   def encode_element(:float, v), do: Wire.encode_float32(v)
   def encode_element(:double, v), do: Wire.encode_float64(v)
-  def encode_element(:string, v), do: Wire.encode_length_prefixed(v)
+
+  def encode_element(:string, v) when is_binary(v) do
+    if String.valid?(v) do
+      Wire.encode_length_prefixed(v)
+    else
+      raise ArgumentError, "invalid UTF-8 string"
+    end
+  end
+
+  def encode_element(:string, v) do
+    raise ArgumentError, "expected UTF-8 string binary, got #{inspect(v)}"
+  end
+
   def encode_element(:bytes, v), do: Wire.encode_length_prefixed(v)
 
   def encode_element({:message, _mod}, nil), do: <<0x01>>
@@ -121,7 +133,7 @@ defmodule OmniBuf.Codec do
   end
 
   defp encode_array_elements(:string, list),
-    do: Enum.map(list, fn s -> Wire.encode_length_prefixed(s) end)
+    do: Enum.map(list, fn s -> encode_element(:string, s) end)
 
   defp encode_array_elements(:uint32, list),
     do: Enum.map(list, fn v -> Wire.encode_varint(Wire.narrow_uint32(v)) end)

@@ -754,8 +754,18 @@ defmodule OmniBuf.Schema do
 
     quote do
       case Map.fetch!(msg, unquote(name)) do
-        "" -> []
-        s -> [unquote(tag), Wire.encode_varint(byte_size(s)), s]
+        "" ->
+          []
+
+        s when is_binary(s) ->
+          if String.valid?(s) do
+            [unquote(tag), Wire.encode_varint(byte_size(s)), s]
+          else
+            raise ArgumentError, "invalid UTF-8 string"
+          end
+
+        other ->
+          raise ArgumentError, "expected UTF-8 string binary, got #{inspect(other)}"
       end
     end
   end
@@ -947,7 +957,17 @@ defmodule OmniBuf.Schema do
     tag = Wire.encode_tag(num, 10)
 
     quote do
-      [unquote(tag), Wire.encode_varint(byte_size(unquote(val_ast))), unquote(val_ast)]
+      case unquote(val_ast) do
+        s when is_binary(s) ->
+          if String.valid?(s) do
+            [unquote(tag), Wire.encode_varint(byte_size(s)), s]
+          else
+            raise ArgumentError, "invalid UTF-8 string"
+          end
+
+        other ->
+          raise ArgumentError, "expected UTF-8 string binary, got #{inspect(other)}"
+      end
     end
   end
 

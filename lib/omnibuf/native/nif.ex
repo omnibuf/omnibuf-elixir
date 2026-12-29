@@ -90,10 +90,19 @@ defmodule OmniBuf.Native.NIF do
   def nif_opaque_find_last(_bin, _target_field, _target_wt),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def nif_opaque_find_last_dirty(_bin, _target_field, _target_wt),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def nif_opaque_find_all(_bin, _target_field, _target_wt),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def nif_opaque_find_all_dirty(_bin, _target_field, _target_wt),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def nif_opaque_extract_submsg(_bin, _target_field),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_opaque_extract_submsg_dirty(_bin, _target_field),
     do: :erlang.nif_error(:nif_not_loaded)
 
   def nif_opaque_splice(_packet, _dirty_list),

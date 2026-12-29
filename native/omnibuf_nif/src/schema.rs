@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
-use omnibuf::field0::validate_field0;
 use omnibuf::wire::{
     MAX_FIELD_NUMBER, MAX_NESTING_DEPTH, WIRE_ARRAY, WIRE_BOOL_FALSE, WIRE_BOOL_TRUE, WIRE_BYTES,
-    WIRE_FIXED32, WIRE_FIXED64, WIRE_FLOAT32, WIRE_FLOAT64, WIRE_MAP, WIRE_SFIXED32, WIRE_SFIXED64,
-    WIRE_SINT, WIRE_STRING, WIRE_SUB_MSG, WIRE_UINT, append_bytes_elem, append_tag, append_varint,
-    decode_varint, decode_zigzag, encode_zigzag, parse_array_header, parse_map_header,
-    patch_reserved_varint, read_len_slice, read_str_slice, read_tag_at, validate_value,
+    WIRE_EXTENDED, WIRE_FIXED32, WIRE_FIXED64, WIRE_FLOAT32, WIRE_FLOAT64, WIRE_MAP, WIRE_SFIXED32,
+    WIRE_SFIXED64, WIRE_SINT, WIRE_STRING, WIRE_SUB_MSG, WIRE_UINT, append_bytes_elem, append_tag,
+    append_varint, decode_varint, decode_zigzag, encode_zigzag, fast_skip_value,
+    parse_array_header, parse_map_header, patch_reserved_varint, read_len_slice, read_str_slice,
+    read_tag_at,
 };
 use rustler::types::atom::Atom;
 use rustler::types::list::ListIterator;
@@ -545,7 +545,21 @@ pub fn encode_message<'a, const BOUNDED: bool>(
                     dst.extend_from_slice(&bits.to_le_bytes());
                 }
             }
-            ElemKind::String | ElemKind::Bytes => {
+            ElemKind::String => {
+                let bin: Binary<'a> = val.decode()?;
+                let slice = bin.as_slice();
+                if !slice.is_empty() {
+                    if std::str::from_utf8(slice).is_err() {
+                        return Err(EncodeErr::Nif(rustler::Error::BadArg));
+                    }
+                    if BOUNDED && dst.len().saturating_add(slice.len()) > NORMAL_ENCODE_MAX_BYTES {
+                        return Err(EncodeErr::DirtyYield);
+                    }
+                    dst.extend_from_slice(tag);
+                    append_bytes_elem(dst, slice);
+                }
+            }
+            ElemKind::Bytes => {
                 let bin: Binary<'a> = val.decode()?;
                 let slice = bin.as_slice();
                 if !slice.is_empty() {
@@ -688,6 +702,9 @@ fn encode_map_body<'a, const BOUNDED: bool>(
                 let mut key_bytes = dst.len();
                 for (k, v) in iter {
                     let kb: Binary<'a> = k.decode()?;
+                    if std::str::from_utf8(kb.as_slice()).is_err() {
+                        return Err(EncodeErr::Nif(rustler::Error::BadArg));
+                    }
                     if BOUNDED {
                         key_bytes = key_bytes.saturating_add(kb.as_slice().len());
                         if key_bytes > NORMAL_ENCODE_MAX_BYTES {
@@ -1027,7 +1044,7 @@ pub fn decode_message<'a>(
                     format!("Field #0 must have WireSubMsg (12), got {wt}"),
                 ));
             }
-            pos = validate_field0(raw, pos, depth).map_err(DecodeErr::from_omnibuf)?;
+            pos = validate_field0_with_budget(raw, pos, depth, budget)?;
             continue;
         }
 
@@ -1043,7 +1060,7 @@ pub fn decode_message<'a>(
         };
 
         let Some(fi) = field_idx_opt else {
-            pos = validate_value(raw, pos, wt, depth).map_err(DecodeErr::from_omnibuf)?;
+            pos = validate_value_with_budget(raw, pos, wt, depth, budget)?;
             continue;
         };
 
@@ -1212,7 +1229,7 @@ pub fn decode_message<'a>(
             }
             // Wire type mismatch on known field: skip with validation
             _ => {
-                pos = validate_value(raw, pos, wt, depth).map_err(DecodeErr::from_omnibuf)?;
+                pos = validate_value_with_budget(raw, pos, wt, depth, budget)?;
             }
         }
     }
@@ -1485,5 +1502,335 @@ fn decode_element<'a>(
             )?;
             Ok((m, next_pos))
         }
+    }
+}
+
+fn validate_schema_meta_with_budget(
+    data: &[u8],
+    depth: usize,
+    budget: &mut DecodeBudget,
+) -> Result<(), DecodeErr> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(DecodeErr::new(
+            atoms::max_depth_exceeded(),
+            format!("max container depth {MAX_NESTING_DEPTH} exceeded"),
+        ));
+    }
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some((fnum, wt, next)) = read_tag_at(data, pos) else {
+            return Err(DecodeErr::new(
+                atoms::invalid_field_zero(),
+                format!("invalid or truncated tag in Field #0 SchemaMeta at {pos}"),
+            ));
+        };
+        pos = next;
+        match fnum {
+            0 => {
+                return Err(DecodeErr::new(
+                    atoms::invalid_field_zero(),
+                    "nested Field #0 inside SchemaMeta",
+                ));
+            }
+            1 => {
+                if wt != WIRE_STRING {
+                    return Err(DecodeErr::new(
+                        atoms::invalid_field_zero(),
+                        format!("SchemaMeta field #1 must be WireString, got {wt}"),
+                    ));
+                }
+                let (_, end) = read_str_slice(data, pos).map_err(DecodeErr::from_omnibuf)?;
+                pos = end;
+            }
+            2 => {
+                if wt != WIRE_MAP {
+                    return Err(DecodeErr::new(
+                        atoms::invalid_field_zero(),
+                        format!("SchemaMeta field #2 must be WireMap, got {wt}"),
+                    ));
+                }
+                if depth + 1 > MAX_NESTING_DEPTH {
+                    return Err(DecodeErr::new(
+                        atoms::max_depth_exceeded(),
+                        format!("max container depth {MAX_NESTING_DEPTH} exceeded"),
+                    ));
+                }
+                let (body, end) = read_len_slice(data, pos, 3).map_err(DecodeErr::from_omnibuf)?;
+                pos = end;
+                let (key_wt, val_wt, count, mut p) = parse_map_header(body).ok_or_else(|| {
+                    DecodeErr::new(
+                        atoms::invalid_field_zero(),
+                        "invalid SchemaMeta fields map header",
+                    )
+                })?;
+                if key_wt != WIRE_UINT || val_wt != WIRE_STRING {
+                    return Err(DecodeErr::new(
+                        atoms::invalid_field_zero(),
+                        "invalid SchemaMeta fields map key/val types",
+                    ));
+                }
+                budget.add_elements(count)?;
+                for _ in 0..count {
+                    let Some((k64, kn)) = decode_varint(&body[p..]) else {
+                        return Err(DecodeErr::new(
+                            atoms::truncated_varint(),
+                            format!("truncated SchemaMeta field key at {p}"),
+                        ));
+                    };
+                    if k64 == 0 || k64 > MAX_FIELD_NUMBER {
+                        return Err(DecodeErr::new(
+                            atoms::invalid_field_zero(),
+                            format!("invalid SchemaMeta field number {k64}"),
+                        ));
+                    }
+                    p += kn;
+                    let (_, next_p) = read_str_slice(body, p).map_err(DecodeErr::from_omnibuf)?;
+                    p = next_p;
+                }
+                if p != body.len() {
+                    return Err(DecodeErr::new(
+                        atoms::trailing_bytes(),
+                        "trailing bytes in SchemaMeta fields map",
+                    ));
+                }
+            }
+            3 => {
+                if wt != WIRE_MAP {
+                    return Err(DecodeErr::new(
+                        atoms::invalid_field_zero(),
+                        format!("SchemaMeta field #3 must be WireMap, got {wt}"),
+                    ));
+                }
+                if depth + 1 > MAX_NESTING_DEPTH {
+                    return Err(DecodeErr::new(
+                        atoms::max_depth_exceeded(),
+                        format!("max container depth {MAX_NESTING_DEPTH} exceeded"),
+                    ));
+                }
+                let (body, end) = read_len_slice(data, pos, 3).map_err(DecodeErr::from_omnibuf)?;
+                pos = end;
+                let (key_wt, val_wt, count, mut p) = parse_map_header(body).ok_or_else(|| {
+                    DecodeErr::new(
+                        atoms::invalid_field_zero(),
+                        "invalid SchemaMeta children map header",
+                    )
+                })?;
+                if key_wt != WIRE_UINT || val_wt != WIRE_SUB_MSG {
+                    return Err(DecodeErr::new(
+                        atoms::invalid_field_zero(),
+                        "invalid SchemaMeta children map key/val types",
+                    ));
+                }
+                budget.add_elements(count)?;
+                for _ in 0..count {
+                    let Some((k64, kn)) = decode_varint(&body[p..]) else {
+                        return Err(DecodeErr::new(
+                            atoms::truncated_varint(),
+                            format!("truncated SchemaMeta child key at {p}"),
+                        ));
+                    };
+                    if k64 == 0 || k64 > MAX_FIELD_NUMBER {
+                        return Err(DecodeErr::new(
+                            atoms::invalid_field_zero(),
+                            format!("invalid SchemaMeta child field number {k64}"),
+                        ));
+                    }
+                    p += kn;
+                    let (child_bytes, next_p) =
+                        read_len_slice(body, p, 0).map_err(DecodeErr::from_omnibuf)?;
+                    validate_schema_meta_with_budget(child_bytes, depth + 2, budget)?;
+                    p = next_p;
+                }
+                if p != body.len() {
+                    return Err(DecodeErr::new(
+                        atoms::trailing_bytes(),
+                        "trailing bytes in SchemaMeta children map",
+                    ));
+                }
+            }
+            _ => {
+                pos = validate_value_with_budget(data, pos, wt, depth, budget)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_field0_with_budget(
+    data: &[u8],
+    pos: usize,
+    depth: usize,
+    budget: &mut DecodeBudget,
+) -> Result<usize, DecodeErr> {
+    let (body, next_pos) = read_len_slice(data, pos, 0).map_err(DecodeErr::from_omnibuf)?;
+    validate_schema_meta_with_budget(body, depth + 1, budget)?;
+    Ok(next_pos)
+}
+
+fn validate_message_with_budget(
+    data: &[u8],
+    depth: usize,
+    budget: &mut DecodeBudget,
+) -> Result<(), DecodeErr> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(DecodeErr::new(
+            atoms::max_depth_exceeded(),
+            format!("max container depth {MAX_NESTING_DEPTH} exceeded"),
+        ));
+    }
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some((fnum, wt, next)) = read_tag_at(data, pos) else {
+            return Err(DecodeErr::new(
+                atoms::parse_error(),
+                format!("invalid or truncated tag at {pos}"),
+            ));
+        };
+        pos = next;
+        if fnum == 0 {
+            if wt != WIRE_SUB_MSG {
+                return Err(DecodeErr::new(
+                    atoms::invalid_field_zero(),
+                    format!("Field #0 must have WireSubMsg (12), got {wt}"),
+                ));
+            }
+            pos = validate_field0_with_budget(data, pos, depth, budget)?;
+        } else {
+            pos = validate_value_with_budget(data, pos, wt, depth, budget)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_collection_entry_with_budget(
+    body: &[u8],
+    pos: usize,
+    wt: u8,
+    depth: usize,
+    budget: &mut DecodeBudget,
+) -> Result<usize, DecodeErr> {
+    if wt == WIRE_BOOL_FALSE {
+        let b = *body.get(pos).ok_or_else(|| {
+            DecodeErr::new(atoms::truncated_bool(), "truncated bool in container")
+        })?;
+        if b > 1 {
+            return Err(DecodeErr::new(
+                atoms::invalid_bool_byte(),
+                format!("invalid bool byte {b} in container"),
+            ));
+        }
+        return Ok(pos + 1);
+    }
+    validate_value_with_budget(body, pos, wt, depth, budget)
+}
+
+fn validate_value_with_budget(
+    data: &[u8],
+    pos: usize,
+    wt: u8,
+    depth: usize,
+    budget: &mut DecodeBudget,
+) -> Result<usize, DecodeErr> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(DecodeErr::new(
+            atoms::max_depth_exceeded(),
+            format!("max container depth {MAX_NESTING_DEPTH} exceeded"),
+        ));
+    }
+    if pos > data.len() {
+        return Err(DecodeErr::new(
+            atoms::parse_error(),
+            format!("position {pos} out of bounds"),
+        ));
+    }
+    match wt {
+        WIRE_STRING => {
+            let (_, end) = read_str_slice(data, pos).map_err(DecodeErr::from_omnibuf)?;
+            Ok(end)
+        }
+        WIRE_BYTES => {
+            let (_, end) = read_len_slice(data, pos, 0).map_err(DecodeErr::from_omnibuf)?;
+            Ok(end)
+        }
+        WIRE_SUB_MSG => {
+            let (body, end) = read_len_slice(data, pos, 0).map_err(DecodeErr::from_omnibuf)?;
+            validate_message_with_budget(body, depth + 1, budget)?;
+            Ok(end)
+        }
+        WIRE_ARRAY => {
+            if depth + 1 > MAX_NESTING_DEPTH {
+                return Err(DecodeErr::new(
+                    atoms::max_depth_exceeded(),
+                    format!("max container depth {MAX_NESTING_DEPTH} exceeded"),
+                ));
+            }
+            let (body, end) = read_len_slice(data, pos, 2).map_err(DecodeErr::from_omnibuf)?;
+            let (elem_wt, count, mut p) = parse_array_header(body)
+                .ok_or_else(|| DecodeErr::new(atoms::parse_error(), "invalid WireArray header"))?;
+            budget.add_elements(count)?;
+            match elem_wt {
+                WIRE_BOOL_FALSE => {
+                    if body[p..].iter().any(|&b| b > 1) {
+                        return Err(DecodeErr::new(
+                            atoms::invalid_bool_byte(),
+                            "invalid bool byte in WireArray",
+                        ));
+                    }
+                }
+                WIRE_FIXED32 | WIRE_SFIXED32 | WIRE_FLOAT32 | WIRE_FIXED64 | WIRE_SFIXED64
+                | WIRE_FLOAT64 => {}
+                _ => {
+                    for _ in 0..count {
+                        p = validate_collection_entry_with_budget(
+                            body,
+                            p,
+                            elem_wt,
+                            depth + 1,
+                            budget,
+                        )?;
+                    }
+                    if p != body.len() {
+                        return Err(DecodeErr::new(
+                            atoms::trailing_bytes(),
+                            "trailing bytes in WireArray",
+                        ));
+                    }
+                }
+            }
+            Ok(end)
+        }
+        WIRE_MAP => {
+            if depth + 1 > MAX_NESTING_DEPTH {
+                return Err(DecodeErr::new(
+                    atoms::max_depth_exceeded(),
+                    format!("max container depth {MAX_NESTING_DEPTH} exceeded"),
+                ));
+            }
+            let (body, end) = read_len_slice(data, pos, 3).map_err(DecodeErr::from_omnibuf)?;
+            let (key_wt, val_wt, count, mut p) = parse_map_header(body)
+                .ok_or_else(|| DecodeErr::new(atoms::parse_error(), "invalid WireMap header"))?;
+            budget.add_elements(count)?;
+            for _ in 0..count {
+                p = validate_collection_entry_with_budget(body, p, key_wt, depth + 1, budget)?;
+                p = validate_collection_entry_with_budget(body, p, val_wt, depth + 1, budget)?;
+            }
+            if p != body.len() {
+                return Err(DecodeErr::new(
+                    atoms::trailing_bytes(),
+                    "trailing bytes in WireMap",
+                ));
+            }
+            Ok(end)
+        }
+        WIRE_EXTENDED => {
+            let (_, end) = read_len_slice(data, pos, 1).map_err(DecodeErr::from_omnibuf)?;
+            Ok(end)
+        }
+        _ => fast_skip_value(data, pos, wt).ok_or_else(|| {
+            DecodeErr::new(
+                atoms::parse_error(),
+                format!("truncated or invalid wire type {wt} at {pos}"),
+            )
+        }),
     }
 }

@@ -6,7 +6,7 @@ defmodule OmniBuf.Opaque do
   until the final `IO.iodata_to_binary/1` call.
   """
 
-  alias OmniBuf.{Error, Native, Wire}
+  alias OmniBuf.{Error, Native, SchemaMeta, Wire}
 
   @doc """
   Scans `bin` in O(fields) time and returns the raw value binary (starting right after
@@ -29,6 +29,12 @@ defmodule OmniBuf.Opaque do
 
   defp scan_last(bin, target_field, target_wt, found) do
     case Wire.decode_tag(bin) do
+      {:ok, 0, 12, rest} ->
+        case SchemaMeta.decode_field(rest, 0) do
+          {:ok, _meta, next} -> scan_last(next, target_field, target_wt, found)
+          {:error, _} = err -> err
+        end
+
       {:ok, field_num, wt, rest} ->
         found =
           if field_num == target_field and wt_matches?(wt, target_wt) do
@@ -65,6 +71,12 @@ defmodule OmniBuf.Opaque do
 
   defp scan_all(bin, target_field, target_wt, acc) do
     case Wire.decode_tag(bin) do
+      {:ok, 0, 12, rest} ->
+        case SchemaMeta.decode_field(rest, 0) do
+          {:ok, _meta, next} -> scan_all(next, target_field, target_wt, acc)
+          {:error, _} = err -> err
+        end
+
       {:ok, field_num, wt, rest} ->
         acc =
           if field_num == target_field and wt_matches?(wt, target_wt) do
@@ -117,8 +129,14 @@ defmodule OmniBuf.Opaque do
     |> Enum.reverse()
     |> Enum.reduce_while({:ok, []}, fn rest, {:ok, acc} ->
       case Wire.decode_length_prefixed(rest) do
-        {:ok, body, _} -> {:cont, {:ok, [acc, body]}}
-        err -> {:halt, err}
+        {:ok, body, _} ->
+          case validate_framing(body) do
+            :ok -> {:cont, {:ok, [acc, body]}}
+            {:error, _} = err -> {:halt, err}
+          end
+
+        err ->
+          {:halt, err}
       end
     end)
     |> case do
@@ -133,6 +151,12 @@ defmodule OmniBuf.Opaque do
 
   defp scan_last_oneof(bin, branch_specs, acc) do
     case Wire.decode_tag(bin) do
+      {:ok, 0, 12, rest} ->
+        case SchemaMeta.decode_field(rest, 0) do
+          {:ok, _meta, next} -> scan_last_oneof(next, branch_specs, acc)
+          {:error, _} = err -> err
+        end
+
       {:ok, field_num, wt, rest} ->
         acc =
           case Map.fetch(branch_specs, field_num) do
@@ -220,9 +244,21 @@ defmodule OmniBuf.Opaque do
   defp validate_framing(<<>>), do: :ok
 
   defp validate_framing(bin) do
-    with {:ok, _field_num, wt, rest} <- Wire.decode_tag(bin),
-         {:ok, next} <- Wire.skip_fast(wt, rest) do
-      validate_framing(next)
+    case Wire.decode_tag(bin) do
+      {:ok, 0, 12, rest} ->
+        case SchemaMeta.decode_field(rest, 0) do
+          {:ok, _meta, next} -> validate_framing(next)
+          {:error, _} = err -> err
+        end
+
+      {:ok, _field_num, wt, rest} ->
+        case Wire.skip_fast(wt, rest) do
+          {:ok, next} -> validate_framing(next)
+          {:error, _} = err -> err
+        end
+
+      {:error, _} = err ->
+        err
     end
   end
 
@@ -241,6 +277,15 @@ defmodule OmniBuf.Opaque do
     field_start = total - byte_size(cur)
 
     case Wire.decode_tag(cur) do
+      {:ok, 0, 12, rest} ->
+        case SchemaMeta.decode_field(rest, 0) do
+          {:ok, _meta, next} ->
+            splice_loop(packet, next, chunk_start, total, dirty, emitted, chunks)
+
+          {:error, _} = err ->
+            err
+        end
+
       {:ok, field_num, wt, rest} ->
         case Wire.skip_fast(wt, rest) do
           {:ok, next} ->
@@ -299,8 +344,14 @@ defmodule OmniBuf.Opaque do
         {:ok, many} ->
           Enum.reduce_while(many, {:ok, []}, fn {12, rest}, {:ok, acc} ->
             case Wire.decode_length_prefixed(rest) do
-              {:ok, body, _} -> {:cont, {:ok, [acc, body]}}
-              err -> {:halt, err}
+              {:ok, body, _} ->
+                case validate_framing(body) do
+                  :ok -> {:cont, {:ok, [acc, body]}}
+                  {:error, _} = err -> {:halt, err}
+                end
+
+              err ->
+                {:halt, err}
             end
           end)
           |> case do

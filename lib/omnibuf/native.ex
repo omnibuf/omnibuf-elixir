@@ -274,7 +274,12 @@ defmodule OmniBuf.Native do
           {:ok, {:found, 0..15, binary()} | :not_found} | {:error, Error.t()}
   def opaque_find_last(bin, target_field, target_wt) do
     wt_code = if target_wt == :bool, do: 16, else: target_wt
-    wrap_result(NIF.nif_opaque_find_last(bin, target_field, wt_code))
+
+    if byte_size(bin) >= @dirty_threshold do
+      wrap_result(NIF.nif_opaque_find_last_dirty(bin, target_field, wt_code))
+    else
+      wrap_result(NIF.nif_opaque_find_last(bin, target_field, wt_code))
+    end
   end
 
   @doc false
@@ -282,14 +287,23 @@ defmodule OmniBuf.Native do
           {:ok, [{0..15, binary()}]} | {:error, Error.t()}
   def opaque_find_all(bin, target_field, target_wt) do
     wt_code = if target_wt == :bool, do: 16, else: target_wt
-    wrap_result(NIF.nif_opaque_find_all(bin, target_field, wt_code))
+
+    if byte_size(bin) >= @dirty_threshold do
+      wrap_result(NIF.nif_opaque_find_all_dirty(bin, target_field, wt_code))
+    else
+      wrap_result(NIF.nif_opaque_find_all(bin, target_field, wt_code))
+    end
   end
 
   @doc false
   @spec opaque_extract_submsg(binary(), non_neg_integer()) ::
           {:ok, binary() | nil} | {:error, Error.t()}
   def opaque_extract_submsg(bin, field_num) do
-    wrap_result(NIF.nif_opaque_extract_submsg(bin, field_num))
+    if byte_size(bin) >= @dirty_threshold do
+      wrap_result(NIF.nif_opaque_extract_submsg_dirty(bin, field_num))
+    else
+      wrap_result(NIF.nif_opaque_extract_submsg(bin, field_num))
+    end
   end
 
   @doc false

@@ -10,6 +10,7 @@ thread_local! {
 }
 
 use omnibuf::blind::{BlindValue, DecodeBlindOptions, decode_blind_with_options};
+use omnibuf::field0::validate_field0;
 use omnibuf::wire::{
     MAX_NESTING_DEPTH, WIRE_BOOL_FALSE, WIRE_BOOL_TRUE, WIRE_SUB_MSG, read_len_slice, read_tag_at,
     skip_value_opt,
@@ -18,7 +19,8 @@ use rustler::types::list::ListIterator;
 use rustler::{Binary, Encoder, Env, NewBinary, NifResult, ResourceArc, Term};
 
 use crate::schema::{
-    CompiledSchema, DEFAULT_MAX_ELEMENTS, DecodeBudget, DecodeErr, compile_schema_from_term,
+    CompiledSchema, DEFAULT_MAX_ELEMENTS, DEFAULT_MAX_MESSAGE_BYTES, DecodeBudget, DecodeErr,
+    compile_schema_from_term,
 };
 
 pub mod atoms {
@@ -304,14 +306,62 @@ fn wt_matches(wt: u8, target_wt: u8) -> bool {
     }
 }
 
-#[rustler::nif]
-fn nif_opaque_find_last<'a>(
+#[inline]
+fn check_opaque_packet_size(raw: &[u8]) -> Result<(), DecodeErr> {
+    if raw.len() > DEFAULT_MAX_MESSAGE_BYTES {
+        return Err(DecodeErr::new(
+            atoms::message_too_large(),
+            format!(
+                "packet size {} exceeds {}",
+                raw.len(),
+                DEFAULT_MAX_MESSAGE_BYTES
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_opaque_segment_framing(seg: &[u8]) -> Result<(), DecodeErr> {
+    let n = seg.len();
+    let mut pos = 0usize;
+    while pos < n {
+        let Some((fnum, wt, after_tag)) = read_tag_at(seg, pos) else {
+            return Err(DecodeErr::new(
+                atoms::parse_error(),
+                format!("invalid tag in submessage segment at {pos}"),
+            ));
+        };
+        if fnum == 0 {
+            if wt != WIRE_SUB_MSG {
+                return Err(DecodeErr::new(
+                    atoms::invalid_field_zero(),
+                    "Field #0 must be WireSubMsg",
+                ));
+            }
+            pos = validate_field0(seg, after_tag, 0).map_err(DecodeErr::from_omnibuf)?;
+            continue;
+        }
+        let Some(next) = skip_value_opt(seg, after_tag, wt) else {
+            return Err(DecodeErr::new(
+                atoms::parse_error(),
+                format!("truncated value in submessage segment at {after_tag}"),
+            ));
+        };
+        pos = next;
+    }
+    Ok(())
+}
+
+fn opaque_find_last_impl<'a>(
     env: Env<'a>,
     bin: Binary<'a>,
     target_field: u32,
     target_wt: u8,
 ) -> Term<'a> {
     let raw = bin.as_slice();
+    if let Err(err) = check_opaque_packet_size(raw) {
+        return err_tuple(env, err);
+    }
     let n = raw.len();
     let mut pos = 0usize;
     let mut found: Option<(u8, usize)> = None;
@@ -323,11 +373,20 @@ fn nif_opaque_find_last<'a>(
                 DecodeErr::new(atoms::parse_error(), format!("invalid tag at {pos}")),
             );
         };
-        if fnum == 0 && wt != WIRE_SUB_MSG {
-            return err_tuple(
-                env,
-                DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
-            );
+        if fnum == 0 {
+            if wt != WIRE_SUB_MSG {
+                return err_tuple(
+                    env,
+                    DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
+                );
+            }
+            match validate_field0(raw, after_tag, 0) {
+                Ok(next) => {
+                    pos = next;
+                    continue;
+                }
+                Err(err) => return omnibuf_err_tuple(env, err),
+            }
         }
         if fnum == target_field && wt_matches(wt, target_wt) {
             found = Some((wt, after_tag));
@@ -356,13 +415,35 @@ fn nif_opaque_find_last<'a>(
 }
 
 #[rustler::nif]
-fn nif_opaque_find_all<'a>(
+fn nif_opaque_find_last<'a>(
+    env: Env<'a>,
+    bin: Binary<'a>,
+    target_field: u32,
+    target_wt: u8,
+) -> Term<'a> {
+    opaque_find_last_impl(env, bin, target_field, target_wt)
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn nif_opaque_find_last_dirty<'a>(
+    env: Env<'a>,
+    bin: Binary<'a>,
+    target_field: u32,
+    target_wt: u8,
+) -> Term<'a> {
+    opaque_find_last_impl(env, bin, target_field, target_wt)
+}
+
+fn opaque_find_all_impl<'a>(
     env: Env<'a>,
     bin: Binary<'a>,
     target_field: u32,
     target_wt: u8,
 ) -> Term<'a> {
     let raw = bin.as_slice();
+    if let Err(err) = check_opaque_packet_size(raw) {
+        return err_tuple(env, err);
+    }
     let n = raw.len();
     let mut pos = 0usize;
     let mut matches: Vec<(u8, Binary<'a>)> = Vec::new();
@@ -374,11 +455,20 @@ fn nif_opaque_find_all<'a>(
                 DecodeErr::new(atoms::parse_error(), format!("invalid tag at {pos}")),
             );
         };
-        if fnum == 0 && wt != WIRE_SUB_MSG {
-            return err_tuple(
-                env,
-                DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
-            );
+        if fnum == 0 {
+            if wt != WIRE_SUB_MSG {
+                return err_tuple(
+                    env,
+                    DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
+                );
+            }
+            match validate_field0(raw, after_tag, 0) {
+                Ok(next) => {
+                    pos = next;
+                    continue;
+                }
+                Err(err) => return omnibuf_err_tuple(env, err),
+            }
         }
         if fnum == target_field && wt_matches(wt, target_wt) {
             let sub = bin
@@ -402,12 +492,34 @@ fn nif_opaque_find_all<'a>(
 }
 
 #[rustler::nif]
-fn nif_opaque_extract_submsg<'a>(env: Env<'a>, bin: Binary<'a>, target_field: u32) -> Term<'a> {
+fn nif_opaque_find_all<'a>(
+    env: Env<'a>,
+    bin: Binary<'a>,
+    target_field: u32,
+    target_wt: u8,
+) -> Term<'a> {
+    opaque_find_all_impl(env, bin, target_field, target_wt)
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn nif_opaque_find_all_dirty<'a>(
+    env: Env<'a>,
+    bin: Binary<'a>,
+    target_field: u32,
+    target_wt: u8,
+) -> Term<'a> {
+    opaque_find_all_impl(env, bin, target_field, target_wt)
+}
+
+fn opaque_extract_submsg_impl<'a>(env: Env<'a>, bin: Binary<'a>, target_field: u32) -> Term<'a> {
     let raw = bin.as_slice();
+    if let Err(err) = check_opaque_packet_size(raw) {
+        return err_tuple(env, err);
+    }
     let n = raw.len();
     let mut pos = 0usize;
     let mut first: Option<(usize, usize)> = None;
-    let mut multi: Option<Vec<u8>> = None;
+    let mut ranges: Option<Vec<(usize, usize)>> = None;
 
     while pos < n {
         let Some((fnum, wt, after_tag)) = read_tag_at(raw, pos) else {
@@ -416,11 +528,20 @@ fn nif_opaque_extract_submsg<'a>(env: Env<'a>, bin: Binary<'a>, target_field: u3
                 DecodeErr::new(atoms::parse_error(), format!("invalid tag at {pos}")),
             );
         };
-        if fnum == 0 && wt != WIRE_SUB_MSG {
-            return err_tuple(
-                env,
-                DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
-            );
+        if fnum == 0 {
+            if wt != WIRE_SUB_MSG {
+                return err_tuple(
+                    env,
+                    DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
+                );
+            }
+            match validate_field0(raw, after_tag, 0) {
+                Ok(next) => {
+                    pos = next;
+                    continue;
+                }
+                Err(err) => return omnibuf_err_tuple(env, err),
+            }
         }
         if fnum == target_field && wt == WIRE_SUB_MSG {
             let Ok((body, next)) = read_len_slice(raw, after_tag, 0) else {
@@ -431,13 +552,10 @@ fn nif_opaque_extract_submsg<'a>(env: Env<'a>, bin: Binary<'a>, target_field: u3
             };
             let body_start = body.as_ptr() as usize - raw.as_ptr() as usize;
             let body_len = body.len();
-            if let Some(ref mut buf) = multi {
-                buf.extend_from_slice(body);
-            } else if let Some((f_start, f_len)) = first {
-                let mut buf = Vec::with_capacity(f_len + body_len);
-                buf.extend_from_slice(&raw[f_start..f_start + f_len]);
-                buf.extend_from_slice(body);
-                multi = Some(buf);
+            if let Some(ref mut vec) = ranges {
+                vec.push((body_start, body_len));
+            } else if let Some(first_seg) = first {
+                ranges = Some(vec![first_seg, (body_start, body_len)]);
             } else {
                 first = Some((body_start, body_len));
             }
@@ -456,7 +574,18 @@ fn nif_opaque_extract_submsg<'a>(env: Env<'a>, bin: Binary<'a>, target_field: u3
         }
     }
 
-    if let Some(buf) = multi {
+    if let Some(segs) = ranges {
+        let mut total = 0usize;
+        for &(start, len) in &segs {
+            if let Err(err) = validate_opaque_segment_framing(&raw[start..start + len]) {
+                return err_tuple(env, err);
+            }
+            total += len;
+        }
+        let mut buf = Vec::with_capacity(total);
+        for (start, len) in segs {
+            buf.extend_from_slice(&raw[start..start + len]);
+        }
         (atoms::ok(), make_bytes(env, &buf)).encode(env)
     } else if let Some((start, len)) = first {
         let sub = bin
@@ -468,8 +597,25 @@ fn nif_opaque_extract_submsg<'a>(env: Env<'a>, bin: Binary<'a>, target_field: u3
     }
 }
 
+#[rustler::nif]
+fn nif_opaque_extract_submsg<'a>(env: Env<'a>, bin: Binary<'a>, target_field: u32) -> Term<'a> {
+    opaque_extract_submsg_impl(env, bin, target_field)
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn nif_opaque_extract_submsg_dirty<'a>(
+    env: Env<'a>,
+    bin: Binary<'a>,
+    target_field: u32,
+) -> Term<'a> {
+    opaque_extract_submsg_impl(env, bin, target_field)
+}
+
 fn opaque_splice_impl<'a>(env: Env<'a>, packet: Binary<'a>, dirty_list: Term<'a>) -> Term<'a> {
     let raw = packet.as_slice();
+    if let Err(err) = check_opaque_packet_size(raw) {
+        return err_tuple(env, err);
+    }
     let Ok(iter) = dirty_list.decode::<ListIterator<'a>>() else {
         return err_tuple(
             env,
@@ -525,11 +671,20 @@ fn opaque_splice_impl<'a>(env: Env<'a>, packet: Binary<'a>, dirty_list: Term<'a>
                     DecodeErr::new(atoms::parse_error(), format!("invalid tag at {pos}")),
                 );
             };
-            if fnum == 0 && wt != WIRE_SUB_MSG {
-                return err_tuple(
-                    env,
-                    DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
-                );
+            if fnum == 0 {
+                if wt != WIRE_SUB_MSG {
+                    return err_tuple(
+                        env,
+                        DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
+                    );
+                }
+                match validate_field0(raw, after_tag, 0) {
+                    Ok(next) => {
+                        pos = next;
+                        continue;
+                    }
+                    Err(err) => return omnibuf_err_tuple(env, err),
+                }
             }
             let Some(field_end) = skip_value_opt(raw, after_tag, wt) else {
                 return err_tuple(
@@ -566,11 +721,20 @@ fn opaque_splice_impl<'a>(env: Env<'a>, packet: Binary<'a>, dirty_list: Term<'a>
                     DecodeErr::new(atoms::parse_error(), format!("invalid tag at {pos}")),
                 );
             };
-            if fnum == 0 && wt != WIRE_SUB_MSG {
-                return err_tuple(
-                    env,
-                    DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
-                );
+            if fnum == 0 {
+                if wt != WIRE_SUB_MSG {
+                    return err_tuple(
+                        env,
+                        DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
+                    );
+                }
+                match validate_field0(raw, after_tag, 0) {
+                    Ok(next) => {
+                        pos = next;
+                        continue;
+                    }
+                    Err(err) => return omnibuf_err_tuple(env, err),
+                }
             }
             let Some(field_end) = skip_value_opt(raw, after_tag, wt) else {
                 return err_tuple(
@@ -639,11 +803,20 @@ fn opaque_splice_impl<'a>(env: Env<'a>, packet: Binary<'a>, dirty_list: Term<'a>
                     DecodeErr::new(atoms::parse_error(), format!("invalid tag at {pos}")),
                 );
             };
-            if fnum == 0 && wt != WIRE_SUB_MSG {
-                return err_tuple(
-                    env,
-                    DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
-                );
+            if fnum == 0 {
+                if wt != WIRE_SUB_MSG {
+                    return err_tuple(
+                        env,
+                        DecodeErr::new(atoms::invalid_field_zero(), "Field #0 must be WireSubMsg"),
+                    );
+                }
+                match validate_field0(raw, after_tag, 0) {
+                    Ok(next) => {
+                        pos = next;
+                        continue;
+                    }
+                    Err(err) => return omnibuf_err_tuple(env, err),
+                }
             }
             let Some(field_end) = skip_value_opt(raw, after_tag, wt) else {
                 return err_tuple(
