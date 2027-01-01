@@ -83,17 +83,32 @@ defmodule OmniBuf.Native do
   @doc false
   @spec encode_struct(module(), struct()) :: binary()
   def encode_struct(mod, msg) do
+    case try_encode_struct(mod, msg) do
+      {:ok, bin} -> bin
+      {:error, %Error{message: msg}} -> raise ArgumentError, msg
+    end
+  end
+
+  @doc false
+  @spec try_encode_struct(module(), struct()) :: {:ok, binary()} | {:error, Error.t()}
+  def try_encode_struct(mod, msg) do
     case compiled_schema(mod) do
       :elixir_only ->
-        IO.iodata_to_binary(mod.encode_iodata_elixir(msg))
+        case mod.try_encode_iodata_elixir(msg) do
+          {:ok, iodata} -> {:ok, IO.iodata_to_binary(iodata)}
+          {:error, _} = err -> err
+        end
 
       {schema, _has_custom_defaults?} ->
         case NIF.nif_encode_struct(schema, msg) do
-          :dirty -> NIF.nif_encode_struct_dirty(schema, msg)
-          bin -> bin
+          :dirty -> wrap_encode_result(NIF.nif_encode_struct_dirty(schema, msg))
+          other -> wrap_encode_result(other)
         end
     end
   end
+
+  defp wrap_encode_result(bin) when is_binary(bin), do: {:ok, bin}
+  defp wrap_encode_result({:error, {reason, msg}}), do: {:error, Error.new(reason, msg)}
 
   @doc false
   @spec decode_struct(module(), binary()) :: {:ok, struct()} | {:error, Error.t()}

@@ -897,6 +897,17 @@ fn encode_struct_impl<'a, const BOUNDED: bool>(
                 }
                 Ok(atoms::dirty().encode(env))
             }
+            Err(schema::EncodeErr::MaxDepthExceeded) => Ok(err_tuple(
+                env,
+                DecodeErr::new(
+                    atoms::max_depth_exceeded(),
+                    format!("max container depth {MAX_NESTING_DEPTH} exceeded"),
+                ),
+            )),
+            Err(schema::EncodeErr::InvalidUtf8) => Ok(err_tuple(
+                env,
+                DecodeErr::new(atoms::invalid_utf8(), "invalid UTF-8 string"),
+            )),
             Err(schema::EncodeErr::Nif(err)) => Err(err),
         };
         if buf.capacity() > MAX_RETAINED_SCRATCH {

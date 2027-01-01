@@ -8,12 +8,28 @@ defmodule OmniBuf.Protobuf do
   alias OmniBuf.Plugin.Editions
 
   @doc """
+  Encodes a standard `elixir-protobuf` struct into OmniBuf wire bytes, returning
+  `{:ok, binary}` or `{:error, %OmniBuf.Error{}}`.
+  Pass `self_describing: true` to prepend Field #0 `SchemaMeta`.
+  """
+  @spec try_encode(struct(), keyword()) :: {:ok, binary()} | {:error, Error.t()}
+  def try_encode(%mod{} = msg, opts \\ []) do
+    case try_encode_iodata(msg, mod, opts) do
+      {:ok, iodata} -> {:ok, IO.iodata_to_binary(iodata)}
+      {:error, _} = err -> err
+    end
+  end
+
+  @doc """
   Encodes a standard `elixir-protobuf` struct into OmniBuf wire bytes.
   Pass `self_describing: true` to prepend Field #0 `SchemaMeta`.
   """
   @spec encode(struct(), keyword()) :: binary()
-  def encode(%mod{} = msg, opts \\ []) do
-    IO.iodata_to_binary(encode_iodata(msg, mod, opts))
+  def encode(%_{} = msg, opts \\ []) do
+    case try_encode(msg, opts) do
+      {:ok, bin} -> bin
+      {:error, %Error{message: err_msg}} -> raise ArgumentError, err_msg
+    end
   end
 
   @doc """
@@ -21,14 +37,24 @@ defmodule OmniBuf.Protobuf do
   """
   @spec encode_iodata(struct(), module(), keyword()) :: iodata()
   def encode_iodata(msg, mod, opts \\ []) do
+    case try_encode_iodata(msg, mod, opts) do
+      {:ok, iodata} -> iodata
+      {:error, %Error{message: err_msg}} -> raise ArgumentError, err_msg
+    end
+  end
+
+  defp try_encode_iodata(msg, mod, opts) do
     props = mod.__message_props__()
-    body = encode_fields(msg, props)
+    body = encode_fields(msg, props, 0)
 
     if Keyword.get(opts, :self_describing, false) do
-      [SchemaMeta.encode_field(schema_meta(mod)), body]
+      {:ok, [SchemaMeta.encode_field(schema_meta(mod)), body]}
     else
-      body
+      {:ok, body}
     end
+  catch
+    {:omnibuf_encode_error, reason, err_msg} ->
+      Error.parse(reason, err_msg)
   end
 
   @doc """
@@ -199,7 +225,14 @@ defmodule OmniBuf.Protobuf do
   # Encoding
   # ---------------------------------------------------------------------------
 
-  defp encode_fields(msg, props) do
+  defp encode_fields(msg, props, depth) do
+    if depth > Wire.max_depth() do
+      throw(
+        {:omnibuf_encode_error, :max_depth_exceeded,
+         "max container depth #{Wire.max_depth()} exceeded"}
+      )
+    end
+
     oneof_names = Map.new(props.oneof, fn {name, idx} -> {idx, name} end)
 
     Enum.map(props.ordered_tags, fn fnum ->
@@ -208,13 +241,13 @@ defmodule OmniBuf.Protobuf do
       case fp.oneof do
         nil ->
           val = Map.get(msg, fp.name_atom)
-          encode_field(fp, val, explicit_presence_field?(props.syntax, fp))
+          encode_field(fp, val, explicit_presence_field?(props.syntax, fp), depth)
 
         idx ->
           oneof_key = Map.fetch!(oneof_names, idx)
 
           case Map.get(msg, oneof_key) do
-            {fname, val} when fname == fp.name_atom -> encode_field(fp, val, true)
+            {fname, val} when fname == fp.name_atom -> encode_field(fp, val, true, depth)
             _ -> []
           end
       end
@@ -229,9 +262,16 @@ defmodule OmniBuf.Protobuf do
   defp explicit_presence_field?(_syntax, %{required?: true}), do: true
   defp explicit_presence_field?(_syntax, _fp), do: false
 
-  defp encode_field(%{map?: true} = fp, val, _explicit?) do
+  defp encode_field(%{map?: true} = fp, val, _explicit?, depth) do
     case val do
       m when is_map(m) and map_size(m) > 0 ->
+        if depth + 1 > Wire.max_depth() do
+          throw(
+            {:omnibuf_encode_error, :max_depth_exceeded,
+             "max container depth #{Wire.max_depth()} exceeded"}
+          )
+        end
+
         entry_props = fp.type.__message_props__()
         key_fp = Map.fetch!(entry_props.field_props, 1)
         val_fp = Map.fetch!(entry_props.field_props, 2)
@@ -242,7 +282,7 @@ defmodule OmniBuf.Protobuf do
 
         entries =
           Enum.map(sorted, fn {k, v} ->
-            [encode_pb_element(key_fp, k), encode_pb_element(val_fp, v)]
+            [encode_pb_element(key_fp, k, depth + 1), encode_pb_element(val_fp, v, depth + 1)]
           end)
 
         [
@@ -255,11 +295,18 @@ defmodule OmniBuf.Protobuf do
     end
   end
 
-  defp encode_field(%{repeated?: true} = fp, val, _explicit?) do
+  defp encode_field(%{repeated?: true} = fp, val, _explicit?, depth) do
     case val do
       list when is_list(list) and list != [] ->
+        if depth + 1 > Wire.max_depth() do
+          throw(
+            {:omnibuf_encode_error, :max_depth_exceeded,
+             "max container depth #{Wire.max_depth()} exceeded"}
+          )
+        end
+
         wt = pb_wire_type(fp)
-        elems = Enum.map(list, fn e -> encode_pb_element(fp, e) end)
+        elems = Enum.map(list, fn e -> encode_pb_element(fp, e, depth + 1) end)
 
         [
           Wire.encode_tag(fp.fnum, 13),
@@ -271,17 +318,27 @@ defmodule OmniBuf.Protobuf do
     end
   end
 
-  defp encode_field(%{embedded?: true} = fp, val, _explicit?) do
+  defp encode_field(%{embedded?: true} = fp, val, _explicit?, depth) do
     case val do
       nil ->
         []
 
       sub ->
-        [Wire.encode_tag(fp.fnum, 12), Wire.encode_length_prefixed(encode_iodata(sub, fp.type))]
+        if depth + 1 > Wire.max_depth() do
+          throw(
+            {:omnibuf_encode_error, :max_depth_exceeded,
+             "max container depth #{Wire.max_depth()} exceeded"}
+          )
+        end
+
+        [
+          Wire.encode_tag(fp.fnum, 12),
+          Wire.encode_length_prefixed(encode_fields(sub, fp.type.__message_props__(), depth + 1))
+        ]
     end
   end
 
-  defp encode_field(%{type: :bool} = fp, val, explicit?) do
+  defp encode_field(%{type: :bool} = fp, val, explicit?, _depth) do
     cond do
       val == true -> Wire.encode_tag(fp.fnum, 3)
       val == false and explicit? -> Wire.encode_tag(fp.fnum, 2)
@@ -289,7 +346,7 @@ defmodule OmniBuf.Protobuf do
     end
   end
 
-  defp encode_field(fp, val, explicit?) do
+  defp encode_field(fp, val, explicit?, depth) do
     cond do
       is_nil(val) ->
         []
@@ -299,7 +356,7 @@ defmodule OmniBuf.Protobuf do
 
       true ->
         wt = pb_wire_type(fp)
-        [Wire.encode_tag(fp.fnum, wt), encode_pb_element(fp, val)]
+        [Wire.encode_tag(fp.fnum, wt), encode_pb_element(fp, val, depth)]
     end
   end
 
@@ -347,20 +404,37 @@ defmodule OmniBuf.Protobuf do
 
   defp default_pb_value?(_, _), do: false
 
-  defp encode_pb_element(%{embedded?: true}, nil), do: <<0x01>>
+  defp encode_pb_element(%{embedded?: true}, nil, depth) do
+    if depth + 1 > Wire.max_depth() do
+      throw(
+        {:omnibuf_encode_error, :max_depth_exceeded,
+         "max container depth #{Wire.max_depth()} exceeded"}
+      )
+    end
 
-  defp encode_pb_element(%{embedded?: true, type: mod}, sub),
-    do: Wire.encode_length_prefixed(encode_iodata(sub, mod))
+    <<0x01>>
+  end
 
-  defp encode_pb_element(%{enum?: true, type: {:enum, enum_mod}}, val) do
+  defp encode_pb_element(%{embedded?: true, type: mod}, sub, depth) do
+    if depth + 1 > Wire.max_depth() do
+      throw(
+        {:omnibuf_encode_error, :max_depth_exceeded,
+         "max container depth #{Wire.max_depth()} exceeded"}
+      )
+    end
+
+    Wire.encode_length_prefixed(encode_fields(sub, mod.__message_props__(), depth + 1))
+  end
+
+  defp encode_pb_element(%{enum?: true, type: {:enum, enum_mod}}, val, _depth) do
     Wire.encode_varint(Wire.encode_zigzag(Wire.narrow_int32(enum_to_int(enum_mod, val))))
   end
 
-  defp encode_pb_element(%{type: t}, val) when t in [:float, :double] do
-    Codec.encode_element(t, normalize_pb_float(t, val))
+  defp encode_pb_element(%{type: t}, val, depth) when t in [:float, :double] do
+    Codec.encode_element(t, normalize_pb_float(t, val), depth)
   end
 
-  defp encode_pb_element(%{type: t}, val), do: Codec.encode_element(t, val)
+  defp encode_pb_element(%{type: t}, val, depth), do: Codec.encode_element(t, val, depth)
 
   defp default_struct(mod) do
     props = mod.__message_props__()

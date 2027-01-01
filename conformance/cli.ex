@@ -90,6 +90,10 @@ defmodule OmniBuf.Conformance.CLI do
     IO.binwrite(:stdio, [<<size::little-unsigned-32>>, payload])
   end
 
+  @doc false
+  @spec handle(Request.t()) :: Response.t()
+  def handle(%Request{} = req), do: safe_handle(req)
+
   defp safe_handle(%Request{} = req) do
     handle_request(req)
   rescue
@@ -282,9 +286,10 @@ defmodule OmniBuf.Conformance.CLI do
               end
 
             true ->
-              %Response{
-                omnibuf_payload: PeerUpdate.encode(msg, self_describing: req.self_describing)
-              }
+              case PeerUpdate.try_encode(msg, self_describing: req.self_describing) do
+                {:ok, out} -> %Response{omnibuf_payload: out}
+                {:error, %Error{message: m}} -> %Response{serialize_error: m}
+              end
           end
         else
           {:error, reason} -> %Response{runtime_error: reason}
@@ -394,9 +399,10 @@ defmodule OmniBuf.Conformance.CLI do
               end
 
             true ->
-              %Response{
-                omnibuf_payload: TestAllTypes.encode(msg, self_describing: req.self_describing)
-              }
+              case TestAllTypes.try_encode(msg, self_describing: req.self_describing) do
+                {:ok, out} -> %Response{omnibuf_payload: out}
+                {:error, %Error{message: m}} -> %Response{serialize_error: m}
+              end
           end
         else
           {:error, reason} -> %Response{runtime_error: reason}
@@ -468,9 +474,10 @@ defmodule OmniBuf.Conformance.CLI do
 
         case verify_editions_opaque(msg, op, op_mod, child_op_mod, label) do
           :ok ->
-            %Response{
-              omnibuf_payload: mod.encode(msg, self_describing: req.self_describing)
-            }
+            case mod.try_encode(msg, self_describing: req.self_describing) do
+              {:ok, out} -> %Response{omnibuf_payload: out}
+              {:error, %Error{message: m}} -> %Response{serialize_error: m}
+            end
 
           {:error, reason} ->
             %Response{runtime_error: reason}
@@ -547,9 +554,10 @@ defmodule OmniBuf.Conformance.CLI do
       {:ok, mod} ->
         case Protobuf.decode(req.omnibuf_payload, mod) do
           {:ok, msg} ->
-            %Response{
-              omnibuf_payload: Protobuf.encode(msg, self_describing: req.self_describing)
-            }
+            case Protobuf.try_encode(msg, self_describing: req.self_describing) do
+              {:ok, out} -> %Response{omnibuf_payload: out}
+              {:error, %Error{message: m}} -> %Response{serialize_error: m}
+            end
 
           {:error, %Error{message: msg}} ->
             %Response{parse_error: msg}
@@ -576,7 +584,10 @@ defmodule OmniBuf.Conformance.CLI do
       {:ok, mod} ->
         case mod.decode(req.omnibuf_payload) do
           {:ok, msg} ->
-            %Response{omnibuf_payload: mod.encode(msg, self_describing: req.self_describing)}
+            case mod.try_encode(msg, self_describing: req.self_describing) do
+              {:ok, out} -> %Response{omnibuf_payload: out}
+              {:error, %Error{message: m}} -> %Response{serialize_error: m}
+            end
 
           {:error, %Error{message: msg}} ->
             %Response{parse_error: msg}

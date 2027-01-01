@@ -23,6 +23,8 @@ pub const NORMAL_ENCODE_MAX_ELEMS: usize = 8_192;
 pub enum EncodeErr {
     Nif(rustler::Error),
     DirtyYield,
+    MaxDepthExceeded,
+    InvalidUtf8,
 }
 
 impl From<rustler::Error> for EncodeErr {
@@ -461,7 +463,7 @@ pub fn encode_message<'a, const BOUNDED: bool>(
     remaining_elems: &mut usize,
 ) -> Result<(), EncodeErr> {
     if depth > MAX_NESTING_DEPTH {
-        return Err(EncodeErr::Nif(rustler::Error::BadArg));
+        return Err(EncodeErr::MaxDepthExceeded);
     }
     let msg_schema = &schema.messages[msg_idx];
 
@@ -550,7 +552,7 @@ pub fn encode_message<'a, const BOUNDED: bool>(
                 let slice = bin.as_slice();
                 if !slice.is_empty() {
                     if std::str::from_utf8(slice).is_err() {
-                        return Err(EncodeErr::Nif(rustler::Error::BadArg));
+                        return Err(EncodeErr::InvalidUtf8);
                     }
                     if BOUNDED && dst.len().saturating_add(slice.len()) > NORMAL_ENCODE_MAX_BYTES {
                         return Err(EncodeErr::DirtyYield);
@@ -573,7 +575,7 @@ pub fn encode_message<'a, const BOUNDED: bool>(
             ElemKind::Message(sub_idx) => {
                 if !is_nil(val) {
                     if depth + 1 > MAX_NESTING_DEPTH {
-                        return Err(EncodeErr::Nif(rustler::Error::BadArg));
+                        return Err(EncodeErr::MaxDepthExceeded);
                     }
                     if BOUNDED {
                         if *remaining_elems == 0 || dst.len() > NORMAL_ENCODE_MAX_BYTES {
@@ -600,7 +602,7 @@ pub fn encode_message<'a, const BOUNDED: bool>(
                 let list_len = val.list_length()?;
                 if list_len > 0 || f.emit_empty {
                     if depth + 1 > MAX_NESTING_DEPTH {
-                        return Err(EncodeErr::Nif(rustler::Error::BadArg));
+                        return Err(EncodeErr::MaxDepthExceeded);
                     }
                     dst.extend_from_slice(tag);
                     encode_array_body::<BOUNDED>(
@@ -618,7 +620,7 @@ pub fn encode_message<'a, const BOUNDED: bool>(
                 let map_len = val.map_size()?;
                 if map_len > 0 || f.emit_empty {
                     if depth + 1 > MAX_NESTING_DEPTH {
-                        return Err(EncodeErr::Nif(rustler::Error::BadArg));
+                        return Err(EncodeErr::MaxDepthExceeded);
                     }
                     dst.extend_from_slice(tag);
                     encode_map_body::<BOUNDED>(
@@ -703,7 +705,7 @@ fn encode_map_body<'a, const BOUNDED: bool>(
                 for (k, v) in iter {
                     let kb: Binary<'a> = k.decode()?;
                     if std::str::from_utf8(kb.as_slice()).is_err() {
-                        return Err(EncodeErr::Nif(rustler::Error::BadArg));
+                        return Err(EncodeErr::InvalidUtf8);
                     }
                     if BOUNDED {
                         key_bytes = key_bytes.saturating_add(kb.as_slice().len());
@@ -858,7 +860,7 @@ fn encode_element<'a, const BOUNDED: bool>(
             let bin: Binary<'a> = val.decode()?;
             let slice = bin.as_slice();
             if std::str::from_utf8(slice).is_err() {
-                return Err(EncodeErr::Nif(rustler::Error::BadArg));
+                return Err(EncodeErr::InvalidUtf8);
             }
             if BOUNDED && dst.len().saturating_add(slice.len()) > NORMAL_ENCODE_MAX_BYTES {
                 return Err(EncodeErr::DirtyYield);
@@ -874,12 +876,12 @@ fn encode_element<'a, const BOUNDED: bool>(
             append_bytes_elem(dst, slice);
         }
         ElemKind::Message(sub_idx) => {
+            if depth + 1 > MAX_NESTING_DEPTH {
+                return Err(EncodeErr::MaxDepthExceeded);
+            }
             if is_nil(val) {
                 dst.push(0x01);
             } else {
-                if depth + 1 > MAX_NESTING_DEPTH {
-                    return Err(EncodeErr::Nif(rustler::Error::BadArg));
-                }
                 if BOUNDED && dst.len() > NORMAL_ENCODE_MAX_BYTES {
                     return Err(EncodeErr::DirtyYield);
                 }
@@ -892,7 +894,7 @@ fn encode_element<'a, const BOUNDED: bool>(
         }
         ElemKind::Array(inner) => {
             if depth + 1 > MAX_NESTING_DEPTH {
-                return Err(EncodeErr::Nif(rustler::Error::BadArg));
+                return Err(EncodeErr::MaxDepthExceeded);
             }
             let list_len = val.list_length()?;
             encode_array_body::<BOUNDED>(
@@ -907,7 +909,7 @@ fn encode_element<'a, const BOUNDED: bool>(
         }
         ElemKind::Map(k_kind, v_kind) => {
             if depth + 1 > MAX_NESTING_DEPTH {
-                return Err(EncodeErr::Nif(rustler::Error::BadArg));
+                return Err(EncodeErr::MaxDepthExceeded);
             }
             let map_len = val.map_size()?;
             encode_map_body::<BOUNDED>(

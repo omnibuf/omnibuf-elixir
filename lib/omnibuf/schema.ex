@@ -179,8 +179,28 @@ defmodule OmniBuf.Schema do
 
       @doc false
       def encode_iodata_elixir(%__MODULE__{} = msg) do
-        _ = msg
+        encode_iodata_elixir(msg, 0)
+      end
+
+      @doc false
+      def encode_iodata_elixir(%__MODULE__{} = msg, depth) do
+        if depth > Wire.max_depth() do
+          throw(
+            {:omnibuf_encode_error, :max_depth_exceeded,
+             "max container depth #{Wire.max_depth()} exceeded"}
+          )
+        end
+
+        _ = {msg, depth}
         [unquote_splicing(encode_exprs)]
+      end
+
+      @doc false
+      def try_encode_iodata_elixir(%__MODULE__{} = msg) do
+        {:ok, encode_iodata_elixir(msg, 0)}
+      catch
+        {:omnibuf_encode_error, reason, message} ->
+          OmniBuf.Error.parse(reason, message)
       end
 
       @doc """
@@ -229,20 +249,42 @@ defmodule OmniBuf.Schema do
       end
 
       @doc """
+      Encodes the struct into an OmniBuf binary, returning `{:ok, binary}` or
+      `{:error, %OmniBuf.Error{}}`.
+      Pass `self_describing: true` to prepend Field #0 `SchemaMeta`.
+      """
+      def try_encode(%__MODULE__{} = msg, opts \\ []) do
+        res =
+          if OmniBuf.Native.enabled?() do
+            OmniBuf.Native.try_encode_struct(__MODULE__, msg)
+          else
+            case try_encode_iodata_elixir(msg) do
+              {:ok, iodata} -> {:ok, IO.iodata_to_binary(iodata)}
+              {:error, _} = err -> err
+            end
+          end
+
+        case res do
+          {:ok, body} ->
+            if Keyword.get(opts, :self_describing, false) do
+              {:ok, IO.iodata_to_binary([SchemaMeta.encode_field(schema_meta_for(msg, 1)), body])}
+            else
+              {:ok, body}
+            end
+
+          {:error, _} = err ->
+            err
+        end
+      end
+
+      @doc """
       Encodes the struct into an OmniBuf binary.
       Pass `self_describing: true` to prepend Field #0 `SchemaMeta`.
       """
       def encode(%__MODULE__{} = msg, opts \\ []) do
-        if OmniBuf.Native.enabled?() do
-          body = OmniBuf.Native.encode_struct(__MODULE__, msg)
-
-          if Keyword.get(opts, :self_describing, false) do
-            IO.iodata_to_binary([SchemaMeta.encode_field(schema_meta_for(msg, 1)), body])
-          else
-            body
-          end
-        else
-          IO.iodata_to_binary(encode_iodata(msg, opts))
+        case try_encode(msg, opts) do
+          {:ok, bin} -> bin
+          {:error, %OmniBuf.Error{message: err_msg}} -> raise ArgumentError, err_msg
         end
       end
 
@@ -259,12 +301,16 @@ defmodule OmniBuf.Schema do
             body
           end
         else
-          body = encode_iodata_elixir(msg)
+          case try_encode_iodata_elixir(msg) do
+            {:ok, body} ->
+              if Keyword.get(opts, :self_describing, false) do
+                [SchemaMeta.encode_field(schema_meta_for(msg, 1)), body]
+              else
+                body
+              end
 
-          if Keyword.get(opts, :self_describing, false) do
-            [SchemaMeta.encode_field(schema_meta_for(msg, 1)), body]
-          else
-            body
+            {:error, %OmniBuf.Error{message: err_msg}} ->
+              raise ArgumentError, err_msg
           end
         end
       end
@@ -761,7 +807,7 @@ defmodule OmniBuf.Schema do
           if String.valid?(s) do
             [unquote(tag), Wire.encode_varint(byte_size(s)), s]
           else
-            raise ArgumentError, "invalid UTF-8 string"
+            throw({:omnibuf_encode_error, :invalid_utf8, "invalid UTF-8 string"})
           end
 
         other ->
@@ -786,8 +832,21 @@ defmodule OmniBuf.Schema do
 
     quote do
       case Map.fetch!(msg, unquote(name)) do
-        nil -> []
-        sub -> [unquote(tag), Wire.encode_length_prefixed(unquote(mod).encode_iodata(sub))]
+        nil ->
+          []
+
+        sub ->
+          if depth + 1 > Wire.max_depth() do
+            throw(
+              {:omnibuf_encode_error, :max_depth_exceeded,
+               "max container depth #{Wire.max_depth()} exceeded"}
+            )
+          end
+
+          [
+            unquote(tag),
+            Wire.encode_length_prefixed(unquote(mod).encode_iodata_elixir(sub, depth + 1))
+          ]
       end
     end
   end
@@ -798,7 +857,11 @@ defmodule OmniBuf.Schema do
     quote do
       [
         unquote(tag),
-        Codec.encode_array_value(unquote(Macro.escape(elem_type)), Map.fetch!(msg, unquote(name)))
+        Codec.encode_array_value(
+          unquote(Macro.escape(elem_type)),
+          Map.fetch!(msg, unquote(name)),
+          depth + 1
+        )
       ]
     end
   end
@@ -808,8 +871,14 @@ defmodule OmniBuf.Schema do
 
     quote do
       case Map.fetch!(msg, unquote(name)) do
-        [] -> []
-        list -> [unquote(tag), Codec.encode_array_value(unquote(Macro.escape(elem_type)), list)]
+        [] ->
+          []
+
+        list ->
+          [
+            unquote(tag),
+            Codec.encode_array_value(unquote(Macro.escape(elem_type)), list, depth + 1)
+          ]
       end
     end
   end
@@ -823,7 +892,8 @@ defmodule OmniBuf.Schema do
         Codec.encode_map_value(
           unquote(Macro.escape(kt)),
           unquote(Macro.escape(vt)),
-          Map.fetch!(msg, unquote(name))
+          Map.fetch!(msg, unquote(name)),
+          depth + 1
         )
       ]
     end
@@ -840,7 +910,12 @@ defmodule OmniBuf.Schema do
         m ->
           [
             unquote(tag),
-            Codec.encode_map_value(unquote(Macro.escape(kt)), unquote(Macro.escape(vt)), m)
+            Codec.encode_map_value(
+              unquote(Macro.escape(kt)),
+              unquote(Macro.escape(vt)),
+              m,
+              depth + 1
+            )
           ]
       end
     end
@@ -962,7 +1037,7 @@ defmodule OmniBuf.Schema do
           if String.valid?(s) do
             [unquote(tag), Wire.encode_varint(byte_size(s)), s]
           else
-            raise ArgumentError, "invalid UTF-8 string"
+            throw({:omnibuf_encode_error, :invalid_utf8, "invalid UTF-8 string"})
           end
 
         other ->
@@ -983,7 +1058,19 @@ defmodule OmniBuf.Schema do
     tag = Wire.encode_tag(num, 12)
 
     quote do
-      [unquote(tag), Wire.encode_length_prefixed(unquote(mod).encode_iodata(unquote(val_ast)))]
+      if depth + 1 > Wire.max_depth() do
+        throw(
+          {:omnibuf_encode_error, :max_depth_exceeded,
+           "max container depth #{Wire.max_depth()} exceeded"}
+        )
+      end
+
+      [
+        unquote(tag),
+        Wire.encode_length_prefixed(
+          unquote(mod).encode_iodata_elixir(unquote(val_ast), depth + 1)
+        )
+      ]
     end
   end
 

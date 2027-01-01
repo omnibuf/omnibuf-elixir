@@ -67,58 +67,80 @@ defmodule OmniBuf.Codec do
   Encodes a value for inclusion inside a `WireArray` or `WireMap` (no field tag).
   """
   @spec encode_element(term(), term()) :: iodata()
-  def encode_element(:uint32, v), do: Wire.encode_varint(Wire.narrow_uint32(v))
-  def encode_element(:uint64, v), do: Wire.encode_varint(v)
-  def encode_element(:int32, v), do: Wire.encode_varint(Wire.encode_zigzag(Wire.narrow_int32(v)))
-  def encode_element(:sint32, v), do: Wire.encode_varint(Wire.encode_zigzag(Wire.narrow_int32(v)))
-  def encode_element(:enum, v), do: Wire.encode_varint(Wire.encode_zigzag(Wire.narrow_int32(v)))
+  def encode_element(type, val) do
+    encode_element(type, val, 0)
+  catch
+    {:omnibuf_encode_error, _reason, msg} -> raise ArgumentError, msg
+  end
 
-  def encode_element({:enum, _}, v),
+  @doc false
+  @spec encode_element(term(), term(), non_neg_integer()) :: iodata()
+  def encode_element(:uint32, v, _depth), do: Wire.encode_varint(Wire.narrow_uint32(v))
+  def encode_element(:uint64, v, _depth), do: Wire.encode_varint(v)
+
+  def encode_element(:int32, v, _depth),
     do: Wire.encode_varint(Wire.encode_zigzag(Wire.narrow_int32(v)))
 
-  def encode_element(:int64, v), do: Wire.encode_varint(Wire.encode_zigzag(v))
-  def encode_element(:sint64, v), do: Wire.encode_varint(Wire.encode_zigzag(v))
-  def encode_element(:bool, false), do: <<0>>
-  def encode_element(:bool, true), do: <<1>>
-  def encode_element(:fixed32, v), do: <<v::little-unsigned-32>>
-  def encode_element(:fixed64, v), do: <<v::little-unsigned-64>>
-  def encode_element(:sfixed32, v), do: <<v::little-signed-32>>
-  def encode_element(:sfixed64, v), do: <<v::little-signed-64>>
-  def encode_element(:float, v), do: Wire.encode_float32(v)
-  def encode_element(:double, v), do: Wire.encode_float64(v)
+  def encode_element(:sint32, v, _depth),
+    do: Wire.encode_varint(Wire.encode_zigzag(Wire.narrow_int32(v)))
 
-  def encode_element(:string, v) when is_binary(v) do
+  def encode_element(:enum, v, _depth),
+    do: Wire.encode_varint(Wire.encode_zigzag(Wire.narrow_int32(v)))
+
+  def encode_element({:enum, _}, v, _depth),
+    do: Wire.encode_varint(Wire.encode_zigzag(Wire.narrow_int32(v)))
+
+  def encode_element(:int64, v, _depth), do: Wire.encode_varint(Wire.encode_zigzag(v))
+  def encode_element(:sint64, v, _depth), do: Wire.encode_varint(Wire.encode_zigzag(v))
+  def encode_element(:bool, false, _depth), do: <<0>>
+  def encode_element(:bool, true, _depth), do: <<1>>
+  def encode_element(:fixed32, v, _depth), do: <<v::little-unsigned-32>>
+  def encode_element(:fixed64, v, _depth), do: <<v::little-unsigned-64>>
+  def encode_element(:sfixed32, v, _depth), do: <<v::little-signed-32>>
+  def encode_element(:sfixed64, v, _depth), do: <<v::little-signed-64>>
+  def encode_element(:float, v, _depth), do: Wire.encode_float32(v)
+  def encode_element(:double, v, _depth), do: Wire.encode_float64(v)
+
+  def encode_element(:string, v, _depth) when is_binary(v) do
     if String.valid?(v) do
       Wire.encode_length_prefixed(v)
     else
-      raise ArgumentError, "invalid UTF-8 string"
+      throw({:omnibuf_encode_error, :invalid_utf8, "invalid UTF-8 string"})
     end
   end
 
-  def encode_element(:string, v) do
+  def encode_element(:string, v, _depth) do
     raise ArgumentError, "expected UTF-8 string binary, got #{inspect(v)}"
   end
 
-  def encode_element(:bytes, v), do: Wire.encode_length_prefixed(v)
+  def encode_element(:bytes, v, _depth), do: Wire.encode_length_prefixed(v)
 
-  def encode_element({:message, _mod}, nil), do: <<0x01>>
-
-  def encode_element({:message, mod}, v) do
-    Wire.encode_length_prefixed(mod.encode_iodata(v))
+  def encode_element({:message, _mod}, nil, depth) do
+    check_encode_depth!(depth + 1)
+    <<0x01>>
   end
 
-  def encode_element({:array, elem_type}, list) do
-    encode_array_value(elem_type, list)
+  def encode_element({:message, mod}, v, depth) do
+    check_encode_depth!(depth + 1)
+    Wire.encode_length_prefixed(mod.encode_iodata_elixir(v, depth + 1))
   end
 
-  def encode_element({:map, key_type, val_type}, map) do
-    encode_map_value(key_type, val_type, map)
+  def encode_element({:array, elem_type}, list, depth) do
+    encode_array_value(elem_type, list, depth + 1)
   end
 
-  def encode_element(mod, nil) when is_atom(mod), do: <<0x01>>
+  def encode_element({:map, key_type, val_type}, map, depth) do
+    encode_map_value(key_type, val_type, map, depth + 1)
+  end
 
-  def encode_element(mod, v) when is_atom(mod) do
-    Wire.encode_length_prefixed(mod.encode_iodata(v))
+  def encode_element(mod, nil, depth) when is_atom(mod) do
+    check_encode_depth!(depth + 1)
+    <<0x01>>
+  end
+
+  def encode_element(mod, v, depth) when is_atom(mod) do
+    check_encode_depth!(depth + 1)
+    Wire.encode_length_prefixed(mod.encode_iodata_elixir(v, depth + 1))
   end
 
   @doc """
@@ -126,26 +148,35 @@ defmodule OmniBuf.Codec do
   """
   @spec encode_array_value(term(), list()) :: iodata()
   def encode_array_value(elem_type, list) when is_list(list) do
+    encode_array_value(elem_type, list, 1)
+  catch
+    {:omnibuf_encode_error, _reason, msg} -> raise ArgumentError, msg
+  end
+
+  @doc false
+  @spec encode_array_value(term(), list(), non_neg_integer()) :: iodata()
+  def encode_array_value(elem_type, list, depth) when is_list(list) do
+    check_encode_depth!(depth)
     wt = wire_type_for(elem_type)
     count = length(list)
-    elems = encode_array_elements(elem_type, list)
+    elems = encode_array_elements(elem_type, list, depth)
     Wire.encode_length_prefixed([<<wt>>, Wire.encode_varint(count), elems])
   end
 
-  defp encode_array_elements(:string, list),
-    do: Enum.map(list, fn s -> encode_element(:string, s) end)
+  defp encode_array_elements(:string, list, depth),
+    do: Enum.map(list, fn s -> encode_element(:string, s, depth) end)
 
-  defp encode_array_elements(:uint32, list),
+  defp encode_array_elements(:uint32, list, _depth),
     do: Enum.map(list, fn v -> Wire.encode_varint(Wire.narrow_uint32(v)) end)
 
-  defp encode_array_elements(:uint64, list),
+  defp encode_array_elements(:uint64, list, _depth),
     do: Enum.map(list, fn v -> Wire.encode_varint(v) end)
 
-  defp encode_array_elements(:bool, list),
+  defp encode_array_elements(:bool, list, _depth),
     do: Enum.map(list, fn b -> if(b, do: <<1>>, else: <<0>>) end)
 
-  defp encode_array_elements(elem_type, list),
-    do: Enum.map(list, fn e -> encode_element(elem_type, e) end)
+  defp encode_array_elements(elem_type, list, depth),
+    do: Enum.map(list, fn e -> encode_element(elem_type, e, depth) end)
 
   @doc """
   Encodes a `WireMap` value (`[ByteLen][KeyType: 1B][ValueType: 1B][Count][Entries]`)
@@ -154,6 +185,15 @@ defmodule OmniBuf.Codec do
   """
   @spec encode_map_value(term(), term(), map()) :: iodata()
   def encode_map_value(key_type, val_type, map) when is_map(map) do
+    encode_map_value(key_type, val_type, map, 1)
+  catch
+    {:omnibuf_encode_error, _reason, msg} -> raise ArgumentError, msg
+  end
+
+  @doc false
+  @spec encode_map_value(term(), term(), map(), non_neg_integer()) :: iodata()
+  def encode_map_value(key_type, val_type, map, depth) when is_map(map) do
+    check_encode_depth!(depth)
     kt = wire_type_for(key_type)
     vt = wire_type_for(val_type)
 
@@ -164,10 +204,19 @@ defmodule OmniBuf.Codec do
 
     entries =
       Enum.map(sorted, fn {k, v} ->
-        [encode_element(key_type, k), encode_element(val_type, v)]
+        [encode_element(key_type, k, depth), encode_element(val_type, v, depth)]
       end)
 
     Wire.encode_length_prefixed([<<kt, vt>>, Wire.encode_varint(length(sorted)), entries])
+  end
+
+  defp check_encode_depth!(depth) do
+    if depth > Wire.max_depth() do
+      throw(
+        {:omnibuf_encode_error, :max_depth_exceeded,
+         "max container depth #{Wire.max_depth()} exceeded"}
+      )
+    end
   end
 
   # Narrow 32-bit integer keys before sorting so map ordering matches wire values.

@@ -380,5 +380,116 @@ defmodule OmniBuf.SchemaTest do
       assert_raise Error, fn -> OmniBuf.decode_blind!(<<0x08, 0x00>>) end
       assert_raise Error, fn -> OmniBuf.decode_blind_json!(<<0x08, 0x00>>) end
     end
+
+    test "depth-32 and depth-33 TreeNode crucible vectors reject cleanly without runtime_error in NIF and pure Elixir" do
+      alias OmniBuf.Conformance.CLI
+      alias OmniBuf.Conformance.IPC.{Request, Response}
+
+      # 66-byte depth-32 nested TreeNode (32 primary hops -> leaf id=1 at depth 32;
+      # TreeNode emits empty children/branches/labels containers at depth 33 > MaxDepth 32).
+      vec_depth32 =
+        Base.decode16!(
+          "9981997d997999759971996d996999659961995d995999559951994d994999459941993d993999359931992d992999259921991d991999159911990d990999052103",
+          case: :mixed
+        )
+
+      # 68-byte depth-33 nested TreeNode (33 primary hops -> exceeds MaxDepth 32 on decode).
+      vec_depth33 =
+        Base.decode16!(
+          "99859981997d997999759971996d996999659961995d995999559951994d994999459941993d993999359931992d992999259921991d991999159911990d990999052103",
+          case: :mixed
+        )
+
+      # 64-byte depth-31 nested TreeNode (31 primary hops -> leaf containers sit at depth 32).
+      vec_depth31 =
+        Enum.reduce(1..31, <<0x21, 0x03>>, fn _, inner ->
+          IO.iodata_to_binary([
+            Wire.encode_tag(4, 12),
+            Wire.encode_varint(byte_size(inner)),
+            inner
+          ])
+        end)
+
+      assert byte_size(vec_depth31) == 64
+      assert byte_size(vec_depth32) == 66
+      assert byte_size(vec_depth33) == 68
+
+      modes = if Native.loaded?(), do: [false, true], else: [false]
+
+      for enabled? <- modes do
+        :ok = Native.set_enabled(enabled?)
+
+        # Depth 31 decodes and re-encodes cleanly in both modes.
+        assert {:ok, msg31} = S.TreeNode.decode(vec_depth31)
+        assert {:ok, enc31} = S.TreeNode.try_encode(msg31)
+        assert {:ok, ^msg31} = S.TreeNode.decode(enc31)
+
+        resp31 =
+          CLI.handle(%Request{
+            test_name: "treenode_depth31",
+            message_type: "omnibuf.conformance.TreeNode",
+            tier: 3,
+            omnibuf_payload: vec_depth31
+          })
+
+        assert %Response{
+                 parse_error: "",
+                 serialize_error: "",
+                 runtime_error: "",
+                 omnibuf_payload: ^enc31
+               } = resp31
+
+        # Depth 32 decodes cleanly (wire depth 32 <= 32), but re-encoding TreeNode
+        # hits max container depth 32 on the leaf's emit_empty containers -> {:error, :max_depth_exceeded}
+        # and serialize_error (never runtime_error / unhandled ArgumentError).
+        assert {:ok, msg32} = S.TreeNode.decode(vec_depth32)
+        assert {:ok, _} = Blind.decode(vec_depth32)
+
+        assert {:error, %Error{reason: :max_depth_exceeded}} = S.TreeNode.try_encode(msg32)
+
+        assert {:error, %Error{reason: :max_depth_exceeded}} =
+                 S.TreeNode.try_encode(msg32, self_describing: true)
+
+        assert_raise ArgumentError, ~r/max container depth 32 exceeded/, fn ->
+          S.TreeNode.encode(msg32)
+        end
+
+        resp32 =
+          CLI.handle(%Request{
+            test_name: "treenode_depth32",
+            message_type: "omnibuf.conformance.TreeNode",
+            tier: 3,
+            omnibuf_payload: vec_depth32
+          })
+
+        assert %Response{
+                 parse_error: "",
+                 runtime_error: "",
+                 omnibuf_payload: <<>>
+               } = resp32
+
+        assert resp32.serialize_error != ""
+
+        # Depth 33 fails decode cleanly with :max_depth_exceeded -> parse_error.
+        assert {:error, %Error{reason: :max_depth_exceeded}} = S.TreeNode.decode(vec_depth33)
+        assert {:error, %Error{reason: :max_depth_exceeded}} = Blind.decode(vec_depth33)
+
+        resp33 =
+          CLI.handle(%Request{
+            test_name: "treenode_depth33",
+            message_type: "omnibuf.conformance.TreeNode",
+            tier: 3,
+            omnibuf_payload: vec_depth33
+          })
+
+        assert %Response{
+                 serialize_error: "",
+                 runtime_error: "",
+                 omnibuf_payload: <<>>
+               } = resp33
+
+        assert resp33.parse_error != ""
+      end
+    end
   end
 end

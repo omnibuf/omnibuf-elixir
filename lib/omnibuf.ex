@@ -15,6 +15,15 @@ defmodule OmniBuf do
   alias OmniBuf.{Blind, Error, Protobuf}
 
   @doc """
+  Encodes an `OmniBuf.Schema` or generated Tier 1 struct to an OmniBuf binary,
+  returning `{:ok, binary}` or `{:error, %OmniBuf.Error{}}`.
+  """
+  @spec try_encode(struct(), keyword()) :: {:ok, binary()} | {:error, Error.t()}
+  def try_encode(%mod{} = msg, opts \\ []) do
+    mod.try_encode(msg, opts)
+  end
+
+  @doc """
   Encodes an `OmniBuf.Schema` or generated Tier 1 struct to an OmniBuf binary.
   """
   @spec encode(struct(), keyword()) :: binary()
@@ -99,6 +108,15 @@ defmodule OmniBuf do
   @spec decode_blind_json!(binary(), keyword()) :: String.t()
   def decode_blind_json!(bin, opts \\ []) do
     Blind.decode_json!(bin, opts)
+  end
+
+  @doc """
+  Encodes a standard `elixir-protobuf` struct into OmniBuf wire bytes (Tier 2),
+  returning `{:ok, binary}` or `{:error, %OmniBuf.Error{}}`.
+  """
+  @spec try_encode_proto(struct(), keyword()) :: {:ok, binary()} | {:error, Error.t()}
+  def try_encode_proto(msg, opts \\ []) do
+    Protobuf.try_encode(msg, opts)
   end
 
   @doc """
