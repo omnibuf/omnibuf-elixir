@@ -1576,43 +1576,37 @@ fn decode_array<'a>(
             cur += count;
         }
         ElemKind::Fixed32 => {
-            for chunk in elem_slice[..count * 4].chunks_exact(4) {
-                let bytes: [u8; 4] = chunk.try_into().unwrap();
+            for &bytes in elem_slice[..count * 4].as_chunks::<4>().0 {
                 items.push(u32::from_le_bytes(bytes).encode(env));
             }
             cur += count * 4;
         }
         ElemKind::Fixed64 => {
-            for chunk in elem_slice[..count * 8].chunks_exact(8) {
-                let bytes: [u8; 8] = chunk.try_into().unwrap();
+            for &bytes in elem_slice[..count * 8].as_chunks::<8>().0 {
                 items.push(u64::from_le_bytes(bytes).encode(env));
             }
             cur += count * 8;
         }
         ElemKind::Sfixed32 => {
-            for chunk in elem_slice[..count * 4].chunks_exact(4) {
-                let bytes: [u8; 4] = chunk.try_into().unwrap();
+            for &bytes in elem_slice[..count * 4].as_chunks::<4>().0 {
                 items.push(i32::from_le_bytes(bytes).encode(env));
             }
             cur += count * 4;
         }
         ElemKind::Sfixed64 => {
-            for chunk in elem_slice[..count * 8].chunks_exact(8) {
-                let bytes: [u8; 8] = chunk.try_into().unwrap();
+            for &bytes in elem_slice[..count * 8].as_chunks::<8>().0 {
                 items.push(i64::from_le_bytes(bytes).encode(env));
             }
             cur += count * 8;
         }
         ElemKind::Float32 => {
-            for chunk in elem_slice[..count * 4].chunks_exact(4) {
-                let bytes: [u8; 4] = chunk.try_into().unwrap();
+            for &bytes in elem_slice[..count * 4].as_chunks::<4>().0 {
                 items.push(make_f32_term(env, u32::from_le_bytes(bytes)));
             }
             cur += count * 4;
         }
         ElemKind::Float64 => {
-            for chunk in elem_slice[..count * 8].chunks_exact(8) {
-                let bytes: [u8; 8] = chunk.try_into().unwrap();
+            for &bytes in elem_slice[..count * 8].as_chunks::<8>().0 {
                 items.push(make_f64_term(env, u64::from_le_bytes(bytes)));
             }
             cur += count * 8;
