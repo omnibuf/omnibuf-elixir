@@ -641,6 +641,31 @@ pub fn encode_message<'a, const BOUNDED: bool>(
     Ok(())
 }
 
+#[inline]
+fn varint_encoded_len(v: u64) -> usize {
+    if v < 0x80 {
+        1
+    } else if v < 0x4000 {
+        2
+    } else if v < 0x20_0000 {
+        3
+    } else if v < 0x1000_0000 {
+        4
+    } else if v < 0x08_0000_0000 {
+        5
+    } else if v < 0x0400_0000_0000 {
+        6
+    } else if v < 0x0002_0000_0000_0000 {
+        7
+    } else if v < 0x0100_0000_0000_0000 {
+        8
+    } else if v < 0x8000_0000_0000_0000 {
+        9
+    } else {
+        10
+    }
+}
+
 fn encode_array_body<'a, const BOUNDED: bool>(
     schema: &CompiledSchema,
     elem_kind: &ElemKind,
@@ -657,14 +682,132 @@ fn encode_array_body<'a, const BOUNDED: bool>(
         *remaining_elems -= list_len;
     }
 
+    // Fast path for fixed-size primitive arrays: exact body length is known up front,
+    // avoiding patch_reserved_varint memmove and per-element enum dispatch.
+    let fixed_elem_size = match elem_kind {
+        ElemKind::Bool => Some(1usize),
+        ElemKind::Fixed32 | ElemKind::Sfixed32 | ElemKind::Float32 => Some(4usize),
+        ElemKind::Fixed64 | ElemKind::Sfixed64 | ElemKind::Float64 => Some(8usize),
+        _ => None,
+    };
+
+    if let Some(elem_size) = fixed_elem_size {
+        let count_u64 = list_len as u64;
+        let body_len = 1 + varint_encoded_len(count_u64) + list_len * elem_size;
+        if BOUNDED && dst.len().saturating_add(body_len) > NORMAL_ENCODE_MAX_BYTES {
+            return Err(EncodeErr::DirtyYield);
+        }
+        dst.reserve(varint_encoded_len(body_len as u64) + body_len);
+        append_varint(dst, body_len as u64);
+        dst.push(elem_kind.wire_type());
+        append_varint(dst, count_u64);
+
+        let iter: ListIterator<'a> = list_term.decode()?;
+        match elem_kind {
+            ElemKind::Bool => {
+                for item in iter {
+                    dst.push(if item.decode::<bool>()? { 1 } else { 0 });
+                }
+            }
+            ElemKind::Fixed32 => {
+                for item in iter {
+                    let v = decode_u64_narrow(item)? as u32;
+                    dst.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            ElemKind::Fixed64 => {
+                for item in iter {
+                    let v = decode_u64_narrow(item)?;
+                    dst.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            ElemKind::Sfixed32 => {
+                for item in iter {
+                    let v = decode_i64_narrow(item)? as i32;
+                    dst.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            ElemKind::Sfixed64 => {
+                for item in iter {
+                    let v = decode_i64_narrow(item)?;
+                    dst.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            ElemKind::Float32 => {
+                for item in iter {
+                    let bits = decode_f32_bits(item)?;
+                    dst.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            ElemKind::Float64 => {
+                for item in iter {
+                    let bits = decode_f64_bits(item)?;
+                    dst.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            _ => unreachable!(),
+        }
+        return Ok(());
+    }
+
     let len_pos = dst.len();
+    dst.reserve(list_len.saturating_add(12));
     dst.push(0);
     dst.push(elem_kind.wire_type());
     append_varint(dst, list_len as u64);
 
     let iter: ListIterator<'a> = list_term.decode()?;
-    for item in iter {
-        encode_element::<BOUNDED>(schema, elem_kind, item, dst, depth, remaining_elems)?;
+    match elem_kind {
+        ElemKind::Uint32 => {
+            for item in iter {
+                let v = decode_u64_narrow(item)? as u32;
+                append_varint(dst, u64::from(v));
+            }
+        }
+        ElemKind::Uint64 => {
+            for item in iter {
+                append_varint(dst, decode_u64_narrow(item)?);
+            }
+        }
+        ElemKind::Sint32 => {
+            for item in iter {
+                let v = decode_i64_narrow(item)? as i32;
+                append_varint(dst, encode_zigzag(i64::from(v)));
+            }
+        }
+        ElemKind::Sint64 => {
+            for item in iter {
+                append_varint(dst, encode_zigzag(decode_i64_narrow(item)?));
+            }
+        }
+        ElemKind::String => {
+            for item in iter {
+                let bin: Binary<'a> = item.decode()?;
+                let slice = bin.as_slice();
+                if std::str::from_utf8(slice).is_err() {
+                    return Err(EncodeErr::InvalidUtf8);
+                }
+                if BOUNDED && dst.len().saturating_add(slice.len()) > NORMAL_ENCODE_MAX_BYTES {
+                    return Err(EncodeErr::DirtyYield);
+                }
+                append_bytes_elem(dst, slice);
+            }
+        }
+        ElemKind::Bytes => {
+            for item in iter {
+                let bin: Binary<'a> = item.decode()?;
+                let slice = bin.as_slice();
+                if BOUNDED && dst.len().saturating_add(slice.len()) > NORMAL_ENCODE_MAX_BYTES {
+                    return Err(EncodeErr::DirtyYield);
+                }
+                append_bytes_elem(dst, slice);
+            }
+        }
+        _ => {
+            for item in iter {
+                encode_element::<BOUNDED>(schema, elem_kind, item, dst, depth, remaining_elems)?;
+            }
+        }
     }
 
     let body_len = dst.len() - (len_pos + 1);
@@ -986,6 +1129,8 @@ fn default_term<'a>(env: Env<'a>, kind: &ElemKind) -> Term<'a> {
     }
 }
 
+const STACK_FIELDS: usize = 32;
+
 pub fn decode_message<'a>(
     env: Env<'a>,
     schema: &CompiledSchema,
@@ -1008,20 +1153,35 @@ pub fn decode_message<'a>(
 
     let msg_schema = &schema.messages[msg_idx];
     let n_fields = msg_schema.fields.len();
+    let total_slots = n_fields + 1;
+    let nil_term = atoms::nil().encode(env);
 
-    let mut vals: Vec<Term<'a>> = Vec::with_capacity(n_fields + 1);
-    vals.push(msg_schema.struct_atom.encode(env));
+    // Avoid heap allocations for messages with <= 31 fields by using stack arrays.
+    let mut stack_vals = [nil_term; STACK_FIELDS];
+    let mut heap_vals: Vec<Term<'a>>;
+    let vals: &mut [Term<'a>] = if total_slots <= STACK_FIELDS {
+        &mut stack_vals[..total_slots]
+    } else {
+        heap_vals = vec![nil_term; total_slots];
+        &mut heap_vals[..]
+    };
+
+    vals[0] = msg_schema.struct_atom.encode(env);
+
+    // Track which fields have been populated so we skip allocating default terms
+    // (empty binaries, empty maps, empty lists) for fields present on the wire.
+    let use_lazy_defaults = existing.is_none() && n_fields <= 64;
+    let mut set_mask: u64 = 0;
 
     if let Some(ex) = existing {
-        for f in &msg_schema.fields {
-            let v = ex
+        for (fi, f) in msg_schema.fields.iter().enumerate() {
+            vals[fi + 1] = ex
                 .map_get(f.name_atom)
                 .unwrap_or_else(|_| default_term(env, &f.kind));
-            vals.push(v);
         }
-    } else {
-        for f in &msg_schema.fields {
-            vals.push(default_term(env, &f.kind));
+    } else if !use_lazy_defaults {
+        for (fi, f) in msg_schema.fields.iter().enumerate() {
+            vals[fi + 1] = default_term(env, &f.kind);
         }
     }
 
@@ -1068,13 +1228,16 @@ pub fn decode_message<'a>(
 
         let f = &msg_schema.fields[fi];
         let val_slot = fi + 1;
+        let bit = if use_lazy_defaults { 1u64 << fi } else { 0 };
 
         match (&f.kind, wt) {
             (ElemKind::Bool, WIRE_BOOL_FALSE) => {
                 vals[val_slot] = false.encode(env);
+                set_mask |= bit;
             }
             (ElemKind::Bool, WIRE_BOOL_TRUE) => {
                 vals[val_slot] = true.encode(env);
+                set_mask |= bit;
             }
             (ElemKind::Uint32, WIRE_UINT) => {
                 let Some((v, n)) = decode_varint(&raw[pos..]) else {
@@ -1082,6 +1245,7 @@ pub fn decode_message<'a>(
                 };
                 pos += n;
                 vals[val_slot] = (v as u32).encode(env);
+                set_mask |= bit;
             }
             (ElemKind::Uint64, WIRE_UINT) => {
                 let Some((v, n)) = decode_varint(&raw[pos..]) else {
@@ -1089,6 +1253,7 @@ pub fn decode_message<'a>(
                 };
                 pos += n;
                 vals[val_slot] = v.encode(env);
+                set_mask |= bit;
             }
             (ElemKind::Sint32, WIRE_SINT) => {
                 let Some((u, n)) = decode_varint(&raw[pos..]) else {
@@ -1096,6 +1261,7 @@ pub fn decode_message<'a>(
                 };
                 pos += n;
                 vals[val_slot] = (decode_zigzag(u) as i32).encode(env);
+                set_mask |= bit;
             }
             (ElemKind::Sint64, WIRE_SINT) => {
                 let Some((u, n)) = decode_varint(&raw[pos..]) else {
@@ -1103,6 +1269,7 @@ pub fn decode_message<'a>(
                 };
                 pos += n;
                 vals[val_slot] = decode_zigzag(u).encode(env);
+                set_mask |= bit;
             }
             (ElemKind::Fixed32, WIRE_FIXED32) => {
                 let bytes: [u8; 4] = raw
@@ -1113,6 +1280,7 @@ pub fn decode_message<'a>(
                     })?;
                 pos += 4;
                 vals[val_slot] = u32::from_le_bytes(bytes).encode(env);
+                set_mask |= bit;
             }
             (ElemKind::Fixed64, WIRE_FIXED64) => {
                 let bytes: [u8; 8] = raw
@@ -1123,6 +1291,7 @@ pub fn decode_message<'a>(
                     })?;
                 pos += 8;
                 vals[val_slot] = u64::from_le_bytes(bytes).encode(env);
+                set_mask |= bit;
             }
             (ElemKind::Sfixed32, WIRE_SFIXED32) => {
                 let bytes: [u8; 4] = raw
@@ -1133,6 +1302,7 @@ pub fn decode_message<'a>(
                     })?;
                 pos += 4;
                 vals[val_slot] = i32::from_le_bytes(bytes).encode(env);
+                set_mask |= bit;
             }
             (ElemKind::Sfixed64, WIRE_SFIXED64) => {
                 let bytes: [u8; 8] = raw
@@ -1143,6 +1313,7 @@ pub fn decode_message<'a>(
                     })?;
                 pos += 8;
                 vals[val_slot] = i64::from_le_bytes(bytes).encode(env);
+                set_mask |= bit;
             }
             (ElemKind::Float32, WIRE_FLOAT32) => {
                 let bytes: [u8; 4] = raw
@@ -1153,6 +1324,7 @@ pub fn decode_message<'a>(
                     })?;
                 pos += 4;
                 vals[val_slot] = make_f32_term(env, u32::from_le_bytes(bytes));
+                set_mask |= bit;
             }
             (ElemKind::Float64, WIRE_FLOAT64) => {
                 let bytes: [u8; 8] = raw
@@ -1163,16 +1335,19 @@ pub fn decode_message<'a>(
                     })?;
                 pos += 8;
                 vals[val_slot] = make_f64_term(env, u64::from_le_bytes(bytes));
+                set_mask |= bit;
             }
             (ElemKind::String, WIRE_STRING) => {
                 let (s, next_pos) = read_str_slice(raw, pos).map_err(DecodeErr::from_omnibuf)?;
                 pos = next_pos;
                 vals[val_slot] = make_bytes_term(env, s.as_bytes());
+                set_mask |= bit;
             }
             (ElemKind::Bytes, WIRE_BYTES) => {
                 let (b, next_pos) = read_len_slice(raw, pos, 0).map_err(DecodeErr::from_omnibuf)?;
                 pos = next_pos;
                 vals[val_slot] = make_bytes_term(env, b);
+                set_mask |= bit;
             }
             (ElemKind::Message(sub_idx), WIRE_SUB_MSG) => {
                 if depth + 1 > MAX_NESTING_DEPTH {
@@ -1184,13 +1359,15 @@ pub fn decode_message<'a>(
                 let (body, next_pos) =
                     read_len_slice(raw, pos, 0).map_err(DecodeErr::from_omnibuf)?;
                 pos = next_pos;
-                let existing_sub = if is_nil(vals[val_slot]) {
-                    None
-                } else {
-                    Some(vals[val_slot])
-                };
+                let existing_sub =
+                    if (use_lazy_defaults && (set_mask & bit) == 0) || is_nil(vals[val_slot]) {
+                        None
+                    } else {
+                        Some(vals[val_slot])
+                    };
                 vals[val_slot] =
                     decode_message(env, schema, *sub_idx, body, existing_sub, depth + 1, budget)?;
+                set_mask |= bit;
             }
             (ElemKind::Array(elem_kind), WIRE_ARRAY) => {
                 let (items, next_pos) =
@@ -1202,32 +1379,43 @@ pub fn decode_message<'a>(
                         vec.extend(items);
                     }
                     slot @ None => {
-                        let existing_list = vals[val_slot];
-                        if existing_list.list_length().unwrap_or(0) == 0 {
+                        if use_lazy_defaults || existing.is_none() {
                             *slot = Some(items);
                         } else {
-                            let mut combined: Vec<Term<'a>> = existing_list
-                                .decode::<ListIterator<'a>>()
-                                .map(|it| it.collect())
-                                .unwrap_or_default();
-                            combined.extend(items);
-                            *slot = Some(combined);
+                            let existing_list = vals[val_slot];
+                            if existing_list.list_length().unwrap_or(0) == 0 {
+                                *slot = Some(items);
+                            } else {
+                                let mut combined: Vec<Term<'a>> = existing_list
+                                    .decode::<ListIterator<'a>>()
+                                    .map(|it| it.collect())
+                                    .unwrap_or_default();
+                                combined.extend(items);
+                                *slot = Some(combined);
+                            }
                         }
                     }
                 }
+                set_mask |= bit;
             }
             (ElemKind::Map(k_kind, v_kind), WIRE_MAP) => {
+                let existing_map = if use_lazy_defaults && (set_mask & bit) == 0 {
+                    None
+                } else {
+                    Some(vals[val_slot])
+                };
                 let (merged_map, next_pos) = decode_map(
                     env,
                     schema,
                     (k_kind, v_kind),
                     (raw, pos),
-                    vals[val_slot],
+                    existing_map,
                     depth,
                     budget,
                 )?;
                 pos = next_pos;
                 vals[val_slot] = merged_map;
+                set_mask |= bit;
             }
             // Wire type mismatch on known field: skip with validation
             _ => {
@@ -1244,13 +1432,30 @@ pub fn decode_message<'a>(
         }
     }
 
-    let keys: Vec<Term<'a>> = msg_schema
-        .struct_keys
-        .iter()
-        .map(|a| a.encode(env))
-        .collect();
-    Term::map_from_arrays(env, &keys, &vals)
-        .map_err(|_| DecodeErr::new(atoms::parse_error(), "failed to construct struct map"))
+    if use_lazy_defaults {
+        for (fi, f) in msg_schema.fields.iter().enumerate() {
+            if (set_mask & (1u64 << fi)) == 0 {
+                vals[fi + 1] = default_term(env, &f.kind);
+            }
+        }
+    }
+
+    if total_slots <= STACK_FIELDS {
+        let mut stack_keys = [nil_term; STACK_FIELDS];
+        for (i, a) in msg_schema.struct_keys.iter().enumerate() {
+            stack_keys[i] = a.encode(env);
+        }
+        Term::map_from_arrays(env, &stack_keys[..total_slots], vals)
+            .map_err(|_| DecodeErr::new(atoms::parse_error(), "failed to construct struct map"))
+    } else {
+        let keys: Vec<Term<'a>> = msg_schema
+            .struct_keys
+            .iter()
+            .map(|a| a.encode(env))
+            .collect();
+        Term::map_from_arrays(env, &keys, vals)
+            .map_err(|_| DecodeErr::new(atoms::parse_error(), "failed to construct struct map"))
+    }
 }
 
 fn decode_array<'a>(
@@ -1314,13 +1519,128 @@ fn decode_array<'a>(
 
     budget.add_elements(count)?;
 
+    let mut items = Vec::with_capacity(count.min(4096));
     let mut cur = hdr_len;
-    let mut items = Vec::with_capacity(count.min(1024));
-    for _ in 0..count {
-        let (val, next) = decode_element(env, schema, elem_kind, body, cur, depth + 1, budget)?;
-        items.push(val);
-        cur = next;
+    let elem_slice = &body[hdr_len..];
+
+    match elem_kind {
+        ElemKind::Uint32 => {
+            for _ in 0..count {
+                let Some((v, n)) = decode_varint(&body[cur..]) else {
+                    return Err(DecodeErr::new(atoms::truncated_varint(), "invalid varint"));
+                };
+                items.push((v as u32).encode(env));
+                cur += n;
+            }
+        }
+        ElemKind::Uint64 => {
+            for _ in 0..count {
+                let Some((v, n)) = decode_varint(&body[cur..]) else {
+                    return Err(DecodeErr::new(atoms::truncated_varint(), "invalid varint"));
+                };
+                items.push(v.encode(env));
+                cur += n;
+            }
+        }
+        ElemKind::Sint32 => {
+            for _ in 0..count {
+                let Some((u, n)) = decode_varint(&body[cur..]) else {
+                    return Err(DecodeErr::new(atoms::truncated_varint(), "invalid varint"));
+                };
+                items.push((decode_zigzag(u) as i32).encode(env));
+                cur += n;
+            }
+        }
+        ElemKind::Sint64 => {
+            for _ in 0..count {
+                let Some((u, n)) = decode_varint(&body[cur..]) else {
+                    return Err(DecodeErr::new(atoms::truncated_varint(), "invalid varint"));
+                };
+                items.push(decode_zigzag(u).encode(env));
+                cur += n;
+            }
+        }
+        ElemKind::Bool => {
+            for &b in &elem_slice[..count] {
+                match b {
+                    0 => items.push(false.encode(env)),
+                    1 => items.push(true.encode(env)),
+                    _ => {
+                        return Err(DecodeErr::new(
+                            atoms::invalid_bool_byte(),
+                            format!("invalid boolean byte {b}"),
+                        ));
+                    }
+                }
+            }
+            cur += count;
+        }
+        ElemKind::Fixed32 => {
+            for chunk in elem_slice[..count * 4].chunks_exact(4) {
+                let bytes: [u8; 4] = chunk.try_into().unwrap();
+                items.push(u32::from_le_bytes(bytes).encode(env));
+            }
+            cur += count * 4;
+        }
+        ElemKind::Fixed64 => {
+            for chunk in elem_slice[..count * 8].chunks_exact(8) {
+                let bytes: [u8; 8] = chunk.try_into().unwrap();
+                items.push(u64::from_le_bytes(bytes).encode(env));
+            }
+            cur += count * 8;
+        }
+        ElemKind::Sfixed32 => {
+            for chunk in elem_slice[..count * 4].chunks_exact(4) {
+                let bytes: [u8; 4] = chunk.try_into().unwrap();
+                items.push(i32::from_le_bytes(bytes).encode(env));
+            }
+            cur += count * 4;
+        }
+        ElemKind::Sfixed64 => {
+            for chunk in elem_slice[..count * 8].chunks_exact(8) {
+                let bytes: [u8; 8] = chunk.try_into().unwrap();
+                items.push(i64::from_le_bytes(bytes).encode(env));
+            }
+            cur += count * 8;
+        }
+        ElemKind::Float32 => {
+            for chunk in elem_slice[..count * 4].chunks_exact(4) {
+                let bytes: [u8; 4] = chunk.try_into().unwrap();
+                items.push(make_f32_term(env, u32::from_le_bytes(bytes)));
+            }
+            cur += count * 4;
+        }
+        ElemKind::Float64 => {
+            for chunk in elem_slice[..count * 8].chunks_exact(8) {
+                let bytes: [u8; 8] = chunk.try_into().unwrap();
+                items.push(make_f64_term(env, u64::from_le_bytes(bytes)));
+            }
+            cur += count * 8;
+        }
+        ElemKind::String => {
+            for _ in 0..count {
+                let (s, next) = read_str_slice(body, cur).map_err(DecodeErr::from_omnibuf)?;
+                items.push(make_bytes_term(env, s.as_bytes()));
+                cur = next;
+            }
+        }
+        ElemKind::Bytes => {
+            for _ in 0..count {
+                let (b, next) = read_len_slice(body, cur, 0).map_err(DecodeErr::from_omnibuf)?;
+                items.push(make_bytes_term(env, b));
+                cur = next;
+            }
+        }
+        _ => {
+            for _ in 0..count {
+                let (val, next) =
+                    decode_element(env, schema, elem_kind, body, cur, depth + 1, budget)?;
+                items.push(val);
+                cur = next;
+            }
+        }
     }
+
     if cur != body.len() {
         return Err(DecodeErr::new(
             atoms::trailing_bytes(),
@@ -1335,7 +1655,7 @@ fn decode_map<'a>(
     schema: &CompiledSchema,
     (k_kind, v_kind): (&ElemKind, &ElemKind),
     (raw, pos): (&[u8], usize),
-    mut acc: Term<'a>,
+    existing: Option<Term<'a>>,
     depth: usize,
     budget: &mut DecodeBudget,
 ) -> Result<(Term<'a>, usize), DecodeErr> {
@@ -1366,12 +1686,43 @@ fn decode_map<'a>(
     budget.add_elements(count)?;
 
     let mut cur = hdr_len;
+    if let Some(mut acc) = existing {
+        for _ in 0..count {
+            let (k, after_k) = decode_element(env, schema, k_kind, body, cur, depth + 1, budget)?;
+            let (v, after_v) =
+                decode_element(env, schema, v_kind, body, after_k, depth + 1, budget)?;
+            acc = acc
+                .map_put(k, v)
+                .map_err(|_| DecodeErr::new(atoms::parse_error(), "failed to insert map entry"))?;
+            cur = after_v;
+        }
+        if cur != body.len() {
+            return Err(DecodeErr::new(
+                atoms::trailing_bytes(),
+                "trailing bytes in WireMap",
+            ));
+        }
+        return Ok((acc, next_pos));
+    }
+
+    if count == 0 {
+        if cur != body.len() {
+            return Err(DecodeErr::new(
+                atoms::trailing_bytes(),
+                "trailing bytes in WireMap",
+            ));
+        }
+        return Ok((Term::map_new(env), next_pos));
+    }
+
+    let cap = count.min(4096);
+    let mut keys = Vec::with_capacity(cap);
+    let mut vals = Vec::with_capacity(cap);
     for _ in 0..count {
         let (k, after_k) = decode_element(env, schema, k_kind, body, cur, depth + 1, budget)?;
         let (v, after_v) = decode_element(env, schema, v_kind, body, after_k, depth + 1, budget)?;
-        acc = acc
-            .map_put(k, v)
-            .map_err(|_| DecodeErr::new(atoms::parse_error(), "failed to insert map entry"))?;
+        keys.push(k);
+        vals.push(v);
         cur = after_v;
     }
     if cur != body.len() {
@@ -1380,7 +1731,20 @@ fn decode_map<'a>(
             "trailing bytes in WireMap",
         ));
     }
-    Ok((acc, next_pos))
+
+    match Term::map_from_arrays(env, &keys, &vals) {
+        Ok(m) => Ok((m, next_pos)),
+        Err(_) => {
+            // Fallback for duplicate keys on the wire (last-write-wins).
+            let mut acc = Term::map_new(env);
+            for (k, v) in keys.into_iter().zip(vals) {
+                acc = acc.map_put(k, v).map_err(|_| {
+                    DecodeErr::new(atoms::parse_error(), "failed to insert map entry")
+                })?;
+            }
+            Ok((acc, next_pos))
+        }
+    }
 }
 
 fn decode_element<'a>(
@@ -1492,13 +1856,12 @@ fn decode_element<'a>(
             Ok((items.encode(env), next_pos))
         }
         ElemKind::Map(k_kind, v_kind) => {
-            let empty_map = Term::map_new(env);
             let (m, next_pos) = decode_map(
                 env,
                 schema,
                 (k_kind, v_kind),
                 (raw, pos),
-                empty_map,
+                None,
                 depth,
                 budget,
             )?;
